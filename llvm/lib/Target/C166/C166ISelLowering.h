@@ -46,6 +46,20 @@ public:
     return true;
   }
 
+  /// A word multiply by (2^n +- 1) << m: shifts and an add or subtract,
+  /// shorter than MOV #c / MUL / MOV MDL and without the MDU.
+  bool decomposeMulByConstant(LLVMContext &Context, EVT VT,
+                              SDValue C) const override {
+    auto *N = dyn_cast<ConstantSDNode>(C);
+    if (VT != MVT::i16 || !N)
+      return false;
+    APInt M = N->getAPIntValue().abs();
+    if (M.ule(2))
+      return false;
+    M.lshrInPlace(M.countr_zero());
+    return !M.isOne() && ((M - 1).isPowerOf2() || (M + 1).isPowerOf2());
+  }
+
   bool getPostIndexedAddressParts(SDNode *N, SDNode *Op, SDValue &Base,
                                   SDValue &Offset, ISD::MemIndexedMode &AM,
                                   SelectionDAG &DAG) const override;

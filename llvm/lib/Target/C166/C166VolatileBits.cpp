@@ -117,8 +117,15 @@ static bool updateOf(StoreInst *S, SmallVectorImpl<Instruction *> &Tree,
 static void cloneBefore(ArrayRef<Instruction *> Tree, Instruction *Pos,
                         ValueToValueMapTy &Map) {
   for (Instruction *I : Tree) {
-    if (Map.count(I))
-      continue;   // replaced (the select by one of its values)
+    if (Map.count(I)) {
+      // Replaced (the select by one of its values). A value that is itself
+      // part of the tree is cloned before the select: use its clone, or the
+      // clone of the store would keep using the original, which is erased.
+      Value *V = Map[I];
+      if (auto *VI = dyn_cast<Instruction>(V); VI && Map.count(VI))
+        Map[I] = Map[VI];
+      continue;
+    }
     Instruction *C = I->clone();
     C->insertBefore(Pos->getIterator());
     RemapInstruction(C, Map, RF_IgnoreMissingLocals | RF_NoModuleLevelChanges);

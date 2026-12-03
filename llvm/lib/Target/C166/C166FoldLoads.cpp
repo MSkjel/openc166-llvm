@@ -467,7 +467,9 @@ bool C166FoldLoads::byteCompares(MachineFunction &MF) {
       continue;
     MachineBasicBlock &P = **B.pred_begin();
     auto PT = P.getFirstTerminator(), T = B.getFirstTerminator();
-    if (PT == P.end() || T == B.end())
+    // Only after a byte compare (not a JMP, which has one operand).
+    if (PT == P.end() || T == B.end() ||
+        (PT->getOpcode() != C166::BRCCBrr && PT->getOpcode() != C166::BRCCBri))
       continue;
     unsigned CC = T->getOpcode() == C166::BRCCrr || T->getOpcode() == C166::BRCCri
                       ? T->getOperand(2).getImm()

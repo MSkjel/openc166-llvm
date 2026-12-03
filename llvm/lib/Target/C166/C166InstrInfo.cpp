@@ -262,6 +262,33 @@ bool C166InstrInfo::reverseBranchCondition(
   return true;
 }
 
+/// A166 encodes a bit as a bitoff and, for MOV x, ZEROS (ONES), an SFR
+/// name x as reg; both are short addresses that mean an ESFR only after
+/// EXTR. An address given as a number is a mem operand in the MOV.
+bool C166InstrInfo::needsEXTR(const MachineInstr &MI) {
+  auto ESFR = [](const MachineOperand &MO) {
+    if (MO.isImm())
+      return C166::isESFR(MO.getImm() & 0xFFFF);
+    return MO.isGlobal() && C166::isESFR(MO.getGlobal());
+  };
+  switch (MI.getOpcode()) {
+  case C166::BSET: case C166::BCLR: case C166::BMOVbr:
+  case C166::JBb: case C166::JNBb:
+  case C166::BSETa: case C166::BCLRa: case C166::BMOVNa:
+  case C166::JBa: case C166::JNBa:
+    return ESFR(MI.getOperand(0));
+  case C166::BITLD:
+    return ESFR(MI.getOperand(1));
+  case C166::MOVaZ: case C166::MOVaO: case C166::MOVBaZ: case C166::MOVBaO: {
+    // An odd address is no reg either.
+    const MachineOperand &MO = MI.getOperand(0);
+    return MO.isGlobal() && !(MO.getOffset() & 1) && ESFR(MO);
+  }
+  default:
+    return false;
+  }
+}
+
 // Upper bounds: generic JMP and CALL may become the short forms.
 unsigned C166InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   switch (MI.getOpcode()) {
@@ -330,7 +357,7 @@ unsigned C166InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   case C166::SUB32ri:
     return (MI.getOperand(4).getImm() & 0xFFFF) == 0 ? 4 : 4 + 4;
   case C166::BITLD:
-    return 4 + 4;
+    return (needsEXTR(MI) ? 2 : 0) + 4 + 4;
   case C166::ADD32rh:
   case C166::SUB32rh:
     return 2 + 4;
@@ -388,7 +415,7 @@ unsigned C166InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
   case C166::FSTAhw: case C166::FSTAhb: case C166::FSTAfw: case C166::FSTAfb:
     return 4 + 4;
   default:
-    return get(MI.getOpcode()).getSize();
+    return (needsEXTR(MI) ? 2 : 0) + get(MI.getOpcode()).getSize();
   }
 }
 
@@ -473,6 +500,11 @@ MachineInstr *C166InstrInfo::optimizeLoadInstr(MachineInstr &MI,
   } else {
     return nullptr;
   }
+  // BMOV USR0, x.n has two bitoffs: an EXTR would move USR0 too.
+  bool ToUSR0 = Opc == C166::SETUSR0b || Opc == C166::SETUSR0Nb;
+  if (ToUSR0 && (Addr.isImm() ? C166::isESFR(Addr.getImm())
+                              : C166::isESFR(Addr.getGlobal())))
+    return nullptr;
 
   // Nothing between that may write memory, or a volatile read (the read
   // moves past the loads between).

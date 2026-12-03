@@ -35,17 +35,19 @@ inline StringRef sectionOf(const GlobalValue *GV) {
 }
 
 /// _sfr, _esfr, _xsfr: a register used by its A166 name. The register
-/// header marks the bit-addressable ones (.c166.sfrba).
+/// header marks the bit-addressable ones (.c166.sfrba, .c166.esfrba).
 inline bool isSFR(const GlobalValue *GV) {
   StringRef Sec = sectionOf(GV);
-  return Sec == ".c166.sfr" || Sec == ".c166.sfrba";
+  return Sec == ".c166.sfr" || Sec == ".c166.sfrba" || Sec == ".c166.esfr" ||
+         Sec == ".c166.esfrba";
 }
 
 /// A word whose bits BSET, BCLR and BMOVN can address: a bit-addressable
-/// SFR or a _bitword variable.
+/// SFR or ESFR, or a _bitword variable.
 inline bool isBitAddressable(const GlobalValue *GV) {
   StringRef Sec = sectionOf(GV);
-  return Sec == ".c166.sfrba" || Sec == ".c166.bitword";
+  return Sec == ".c166.sfrba" || Sec == ".c166.esfrba" ||
+         Sec == ".c166.bitword";
 }
 
 /// The same for a fixed address: the bit-addressable RAM and the
@@ -55,13 +57,31 @@ inline bool isBitAddressable(uint64_t A) {
          (A >= 0xF100 && A < 0xF1E0);
 }
 
-/// _sfrbit, or a bit from _atbit(): used by its A166 name (IEN, P2.3).
+/// _sfrbit, _esfrbit, or a bit from _atbit(): used by its A166 name (IEN,
+/// P2.3).
 inline bool isBit(const GlobalValue *GV) {
-  if (sectionOf(GV) == ".c166.bit")
+  StringRef Sec = sectionOf(GV);
+  if (Sec == ".c166.bit" || Sec == ".c166.esfrbit")
     return true;
   StringRef Name = GV->getName();
   return Name.starts_with("\1") && Name.contains('.');
 }
+
+/// An ESFR (0F000H-0F1FFH) or a bit of one: _esfr, _esfrbit, or _atbit()
+/// of an _esfr. A short reg or bitoff operand reaches it only after EXTR;
+/// without, the same short address is the SFR at 0FExxH/0FFxxH.
+inline bool isESFR(const GlobalValue *GV) {
+  StringRef Sec = sectionOf(GV);
+  if (Sec == ".c166.esfr" || Sec == ".c166.esfrba" || Sec == ".c166.esfrbit")
+    return true;
+  StringRef Name = GV->getName();
+  if (!Name.consume_front("\1") || !Name.contains('.'))
+    return false;
+  const GlobalValue *Base =
+      GV->getParent()->getNamedValue(Name.split('.').first);
+  return Base && isESFR(Base);
+}
+inline bool isESFR(uint64_t A) { return A >= 0xF000 && A < 0xF200; }
 
 /// _bitword: a word in the bit-addressable RAM.
 inline bool isBitword(const GlobalValue *GV) {

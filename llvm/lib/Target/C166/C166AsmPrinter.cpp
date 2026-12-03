@@ -60,6 +60,9 @@ class C166AsmPrinter : public AsmPrinter {
   /// How many of the _far/_huge accesses that follow the last EXTS/EXTP
   /// written it still covers.
   unsigned ExtCovered = 0;
+  /// How many of the ESFR accesses that follow the last EXTR it still
+  /// covers.
+  unsigned ExtrCovered = 0;
   /// The source position of the last line marker written.
   const DIFile *MarkerFile = nullptr;
   unsigned MarkerLine = 0;
@@ -90,6 +93,7 @@ public:
 private:
   MCSymbol *symbolFor(const GlobalValue *GV);
   void emitFarExt(const MachineInstr *MI);
+  void emitExtr(const MachineInstr *MI);
   MCOperand lowerOperand(const MachineOperand &MO);
   bool isNearData(const GlobalValue *GV) const;
   // Lowering the operands of a bit instruction (BSET, JB, ...).
@@ -954,6 +958,32 @@ void C166AsmPrinter::emitFarExt(const MachineInstr *MI) {
        {MCOperand::createReg(A.Seg), MCOperand::createImm(N)});
 }
 
+/// EXTR #n before an instruction that reaches an ESFR by a short operand,
+/// unless an earlier one covers it. It covers the ESFR accesses right
+/// after it, up to four instructions; a jump ends the run.
+void C166AsmPrinter::emitExtr(const MachineInstr *MI) {
+  if (ExtrCovered) {
+    --ExtrCovered;
+    return;
+  }
+  auto Length = [](const MachineInstr &I) {
+    return I.getOpcode() == C166::BITLD ? 2u : 1u;
+  };
+  unsigned N = Length(*MI);
+  const MachineInstr *Last = MI;
+  for (const MachineInstr *Next = MI->getNextNode(); Next && !Last->isBranch();
+       Next = Next->getNextNode()) {
+    if (Next->isMetaInstruction())
+      continue;
+    if (!C166InstrInfo::needsEXTR(*Next) || N + Length(*Next) > 4)
+      break;
+    N += Length(*Next);
+    ++ExtrCovered;
+    Last = Next;
+  }
+  emit(C166::EXTR, {MCOperand::createImm(N)});
+}
+
 bool C166AsmPrinter::expandPseudo(const MachineInstr *MI) {
   auto Op = [&](unsigned I) { return lowerOperand(MI->getOperand(I)); };
   switch (MI->getOpcode()) {
@@ -1465,6 +1495,8 @@ void C166AsmPrinter::emitInstruction(const MachineInstr *MI) {
   CPChanged = MI->getOpcode() == C166::BANKIN;
   if (stepAbsorbed(MI))
     return;
+  if (C166InstrInfo::needsEXTR(*MI))
+    emitExtr(MI);
   if (expandPseudo(MI))
     return;
   MCInst Inst;

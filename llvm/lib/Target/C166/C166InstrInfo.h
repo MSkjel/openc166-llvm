@@ -58,6 +58,10 @@ public:
 
   unsigned getInstSizeInBytes(const MachineInstr &MI) const override;
 
+  /// Whether MI reaches an ESFR through a short reg or bitoff operand and so
+  /// needs an EXTR before it.
+  static bool needsEXTR(const MachineInstr &MI);
+
   MachineInstr *optimizeLoadInstr(MachineInstr &MI,
                                   const MachineRegisterInfo *MRI,
                                   Register &FoldAsLoadDefReg,

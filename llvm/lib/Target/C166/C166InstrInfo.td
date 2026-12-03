@@ -665,6 +665,8 @@ foreach sp = ["h", "f"] in {
 }
 }
 def EXTPr : C166Inst<2, (outs), (ins GPR:$pag, imm16:$n), "EXTP\t$pag, #$n", []>;
+// Before instructions that reach ESFRs by short operands (the asm printer).
+def EXTR : C166Inst<2, (outs), (ins imm16:$n), "EXTR\t#$n", []>;
 def MOVrind : C166Inst<2, (outs GPR:$rd), (ins GPR:$a), "MOV\t$rd, [$a]", []>;
 def MOVind  : C166Inst<2, (outs), (ins GPR:$a, GPR:$v), "MOV\t[$a], $v", []>;
 def MOVBrind : C166Inst<2, (outs GPRLlo:$rd), (ins GPR:$a), "MOVB\t$rd, [$a]", []>;

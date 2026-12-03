@@ -40,7 +40,10 @@ void C166TargetInfo::getTargetDefines(const LangOptions &Opts,
   // marks a declaration with a section (or asm label) that the back end
   // turns into the right A166:
   //   .c166.sfr        a special function register, used by its name
+  //   .c166.esfr       the same in the extended SFR area (EXTR before a
+  //                    short reg or bit operand)
   //   .c166.bit        a bit, used by its name (BSET, BCLR, BMOV, JB)
+  //   .c166.esfrbit    a bit of an ESFR
   //   NAME.n (label)   bit n of NAME, from _atbit()
   //   .c166.bitword    a word in the bit-addressable RAM
   //   .c166.at.ADDR    a variable at a fixed address, from _at()
@@ -48,12 +51,16 @@ void C166TargetInfo::getTargetDefines(const LangOptions &Opts,
   Builder.defineMacro("_sfr",
                       "extern volatile unsigned int "
                       "__attribute__((address_space(4), section(\".c166.sfr\")))");
-  Builder.defineMacro("_esfr", "_sfr");
+  Builder.defineMacro("_esfr",
+                      "extern volatile unsigned int "
+                      "__attribute__((address_space(4), section(\".c166.esfr\")))");
   Builder.defineMacro("_xsfr", "_sfr");
   Builder.defineMacro("_sfrbit", "extern volatile _Bool "
                                  "__attribute__((address_space(4), "
                                  "section(\".c166.bit\")))");
-  Builder.defineMacro("_esfrbit", "_sfrbit");
+  Builder.defineMacro("_esfrbit", "extern volatile _Bool "
+                                  "__attribute__((address_space(4), "
+                                  "section(\".c166.esfrbit\")))");
   Builder.defineMacro("_atbit(name, offset)", "__asm__(#name \".\" #offset)");
   Builder.defineMacro("_bit", "_Bool");
   Builder.defineMacro("_bitword",

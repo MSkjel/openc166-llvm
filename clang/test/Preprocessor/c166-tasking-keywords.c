@@ -11,6 +11,8 @@
 // CHECK: #define _C166 89
 // CHECK: #define _MODEL 's'
 // CHECK: #define _at(address) __attribute__((section(".c166.at." #address)))
+// CHECK: #define _esfr extern volatile unsigned int __attribute__((address_space(4), section(".c166.esfr")))
+// CHECK: #define _esfrbit extern volatile _Bool __attribute__((address_space(4), section(".c166.esfrbit")))
 // CHECK: #define _far __attribute__((address_space(1)))
 // CHECK: #define _huge __attribute__((address_space(2)))
 // CHECK: #define _interrupt(number)

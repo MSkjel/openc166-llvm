@@ -10,6 +10,7 @@
 #include "C166.h"
 #include "C166Globals.h"
 #include "C166RegisterInfo.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
@@ -24,14 +25,36 @@ static uint64_t localBytes(const MachineFunction &MF) {
   return MFI.getStackSize() - 2 * MFI.getCalleeSavedInfo().size();
 }
 
+/// Whether inline assembly may change the multiply/divide unit: it has
+/// MDL, MDH or MDC as a clobber or output, or its text names one of them,
+/// a multiply or divide, or a call or trap.
+static bool asmUsesMDUnit(const MachineInstr &MI) {
+  for (MCRegister R : {C166::MDL, C166::MDH, C166::MDC})
+    if (MI.modifiesRegister(R, /*TRI=*/nullptr))
+      return true;
+  static const char *const Names[] = {
+      "MDL",   "MDH",   "MDC",   "MUL",   "MULU",  "DIV",   "DIVU", "DIVL",
+      "DIVLU", "CALLA", "CALLI", "CALLR", "CALLS", "PCALL", "TRAP"};
+  StringRef Text = MI.getOperand(0).getSymbolName();
+  auto IsName = [](char C) { return isAlnum(C) || C == '_' || C == '?'; };
+  while (!Text.empty()) {
+    Text = Text.drop_until(IsName);
+    StringRef Word = Text.take_while(IsName);
+    Text = Text.drop_front(Word.size());
+    for (const char *N : Names)
+      if (Word.equals_insensitive(N))
+        return true;
+  }
+  return false;
+}
+
 /// An interrupt function that multiplies, divides or calls anything must
 /// save the multiply/divide unit for the code it interrupted.
 static bool usesMDUnit(const MachineFunction &MF) {
   for (const MachineBasicBlock &MBB : MF)
     for (const MachineInstr &MI : MBB)
-      // Inline assembly may use MDL/MDH (c166.h's _div32), unseen.
-      if (MI.isCall() || MI.isInlineAsm() ||
-          MI.definesRegister(C166::MDL, /*TRI=*/nullptr))
+      if (MI.isCall() || MI.definesRegister(C166::MDL, /*TRI=*/nullptr) ||
+          (MI.isInlineAsm() && asmUsesMDUnit(MI)))
         return true;
   return false;
 }

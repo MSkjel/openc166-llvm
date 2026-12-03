@@ -90,6 +90,33 @@ void _interrupt(0x25) _using(ISR_RB) banked2(void) { ticks = ticks << 1; }
 // CHECK:       RETI
 void _interrupt(0x26) _using(ISR_RB) nothing(void) {}
 
+// Inline assembly saves MDC/MDH/MDL only when it changes them: MDL, MDH or
+// MDC as a clobber, or a multiply, divide, call or MD register in its text.
+// CHECK-LABEL: _asm_nomd:
+// CHECK-NOT:   MDC
+// CHECK:       RETI
+void _interrupt(-1) _using(push) asm_nomd(void) {
+  __asm__ volatile("NOP" ::: "memory");
+  ticks = ticks + 1;
+}
+// CHECK-LABEL: _asm_clobber:
+// CHECK:       SCXT MDC, #0010H
+// CHECK:       POP MDC
+// CHECK-NEXT:  RETI
+void _interrupt(-1) _using(push) asm_clobber(void) {
+  __asm__ volatile("NOP" ::: "MDL", "mdh");
+}
+// CHECK-LABEL: _asm_mdc:
+// CHECK:       SCXT MDC, #0010H
+void _interrupt(-1) _using(push) asm_mdc(void) {
+  __asm__ volatile("BCLR MDC.4" ::: "MDC");
+}
+// CHECK-LABEL: _asm_text:
+// CHECK:       SCXT MDC, #0010H
+void _interrupt(-1) _using(push) asm_text(void) {
+  __asm__ volatile("MULU R4, R4" ::: "r4");
+}
+
 // CHECK:      C166_AT_6000 SECTION DATA BYTE AT 6000H 'CNEARROM'
 // CHECK:      _magic:
 // CHECK-NEXT: DW 4660

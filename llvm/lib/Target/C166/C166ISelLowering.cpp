@@ -500,9 +500,10 @@ static void memorySecond(SDValue &LHS, SDValue &RHS, unsigned &Cond) {
 /// bytes (CMPB), and is shorter that way: both are bytes extended the same
 /// way, and the zero or sign extension of one of them is saved (a byte
 /// load from memory, x & 0FFH, a sign-extended register). LHS and RHS
-/// become the operands of the CMPB, Cond its condition.
+/// become the operands of the CMPB, Cond its condition. Branch: for a
+/// branch, where nothing comes between the read and the compare.
 static bool byteCompare(SDValue &LHS, SDValue &RHS, unsigned &Cond,
-                        SelectionDAG &DAG) {
+                        SelectionDAG &DAG, bool Branch) {
   if (Cond > C166CC::SGE)
     return false;
   // What is known of one side: whether it is a zero- or sign-extended
@@ -571,9 +572,13 @@ static bool byteCompare(SDValue &LHS, SDValue &RHS, unsigned &Cond,
   Side L = Look(LHS, false), R = Look(RHS, true);
   if (!L.Saves && !R.Saves)
     return false;
-  // A test of a byte for 0 is shorter as MOVBZ, whose flags say it.
+  // A test of a byte for 0 is shorter as MOVBZ, whose flags say it, unless
+  // a branch tests a byte read through a pointer: there MOVB is all, and
+  // its flags say it too.
   if (auto *K = dyn_cast<ConstantSDNode>(RHS))
-    if (K->isZero() && (Cond == C166CC::EQ || Cond == C166CC::NE))
+    if (K->isZero() && (Cond == C166CC::EQ || Cond == C166CC::NE) &&
+        !(Branch && L.Saves &&
+          (isByteLoad(LHS) || LHS.getOpcode() == C166ISD::FARLD)))
       return false;
   if (L.Zext && R.Zext) {
     // Zero-extended bytes compare as unsigned bytes, signed or not.
@@ -595,6 +600,17 @@ static bool byteCompare(SDValue &LHS, SDValue &RHS, unsigned &Cond,
   return true;
 }
 
+/// x == 1 as x != 0 (and x != 1 as x == 0) where x is 0 or 1, a bool
+/// read: the move that made x has set Z for it, so the compare goes.
+static void boolTestAsZero(SDValue LHS, SDValue &RHS, unsigned &Cond,
+                           SelectionDAG &DAG) {
+  if ((Cond != C166CC::EQ && Cond != C166CC::NE) || !isOneConstant(RHS) ||
+      DAG.computeKnownBits(LHS).getMaxValue().ugt(1))
+    return;
+  RHS = DAG.getConstant(0, SDLoc(RHS), RHS.getValueType());
+  Cond = Cond == C166CC::EQ ? C166CC::NE : C166CC::EQ;
+}
+
 SDValue C166TargetLowering::lowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   SDValue Chain = Op.getOperand(0);
   ISD::CondCode CC = cast<CondCodeSDNode>(Op.getOperand(1))->get();
@@ -606,8 +622,10 @@ SDValue C166TargetLowering::lowerBR_CC(SDValue Op, SelectionDAG &DAG) const {
   unsigned Cond = toC166CC(CC);
   foldBooleanTest(LHS, RHS, Cond);
   memorySecond(LHS, RHS, Cond);
-  unsigned Opc = byteCompare(LHS, RHS, Cond, DAG) ? C166ISD::BRCCB
-                                                  : C166ISD::BRCC;
+  bool Byte = byteCompare(LHS, RHS, Cond, DAG, /*Branch=*/true);
+  if (!Byte)
+    boolTestAsZero(LHS, RHS, Cond, DAG);
+  unsigned Opc = Byte ? C166ISD::BRCCB : C166ISD::BRCC;
   return DAG.getNode(Opc, DL, MVT::Other, Chain, LHS, RHS,
                      DAG.getTargetConstant(Cond, DL, MVT::i16), Dest);
 }
@@ -727,8 +745,10 @@ SDValue C166TargetLowering::lowerSELECT_CC(SDValue Op,
   unsigned Cond = toC166CC(CC);
   foldBooleanTest(LHS, RHS, Cond);
   memorySecond(LHS, RHS, Cond);
-  unsigned Opc = byteCompare(LHS, RHS, Cond, DAG) ? C166ISD::SELECT_CCB
-                                                  : C166ISD::SELECT_CC;
+  bool Byte = byteCompare(LHS, RHS, Cond, DAG, /*Branch=*/false);
+  if (!Byte)
+    boolTestAsZero(LHS, RHS, Cond, DAG);
+  unsigned Opc = Byte ? C166ISD::SELECT_CCB : C166ISD::SELECT_CC;
   return DAG.getNode(Opc, DL, MVT::i16, TrueV, FalseV, LHS, RHS,
                      DAG.getTargetConstant(Cond, DL, MVT::i16));
 }

@@ -207,23 +207,54 @@ bool C166DAGToDAGISel::tryRMW(StoreSDNode *St) {
   return false;
 }
 
+/// Whether V is used only as the offset word of _far/_huge accesses, or
+/// (ViaAdd) also plus a constant that is.
+static bool onlyFarAddress(SDValue V, bool ViaAdd) {
+  return all_of(V->users(), [&](SDNode *U) {
+    switch (U->getOpcode()) {
+    case C166ISD::FARLD:
+      return U->getOperand(1) == V;
+    case C166ISD::FARST:
+      return U->getOperand(2) == V && U->getOperand(1) != V;
+    case ISD::ADD:
+      return ViaAdd && isa<ConstantSDNode>(U->getOperand(1)) &&
+             onlyFarAddress(SDValue(U, 0), false);
+    default:
+      return false;
+    }
+  });
+}
+
 /// The offset word of a _far/_huge access as [Rw+#data16]: the sum wraps
-/// at 16 bits either way, and EXTS/EXTP supply the segment or page.
+/// at 16 bits either way, and EXTS/EXTP supply the segment or page. Not
+/// where the sum is made anyway (a loop counter's next value): the base
+/// would have to live on past it.
 bool C166DAGToDAGISel::SelectFarAddr(SDValue Addr, SDValue &Base,
                                      SDValue &Offset) {
   SDLoc DL(Addr);
-  // Not where the sum is made anyway (a loop counter's next value): the
-  // base would have to live on past it.
-  auto OnlyAddress = [&] {
-    return all_of(Addr->users(), [&](SDNode *U) {
-      unsigned Opc = U->getOpcode();
-      return (Opc == C166ISD::FARLD && U->getOperand(1) == Addr) ||
-             (Opc == C166ISD::FARST && U->getOperand(2) == Addr &&
-              U->getOperand(1) != Addr);
-    });
-  };
-  if (CurDAG->isBaseWithConstantOffset(Addr) &&
-      !isa<ConstantSDNode>(Addr.getOperand(0)) && OnlyAddress()) {
+  bool PlusConst = CurDAG->isBaseWithConstantOffset(Addr);
+  // Rw + SOF x (+ c): [Rw+#SOF (x+c)], SOF (x+c) being SOF x + c modulo
+  // 2^16.
+  SDValue Sum = PlusConst ? Addr.getOperand(0) : Addr;
+  int64_t C =
+      PlusConst ? cast<ConstantSDNode>(Addr.getOperand(1))->getSExtValue() : 0;
+  if (Sum.getOpcode() == ISD::ADD && onlyFarAddress(Sum, true)) {
+    for (unsigned I = 0; I != 2; ++I) {
+      SDValue W = Sum.getOperand(I);
+      auto *G = W.getOpcode() == C166ISD::WRAPPER
+                    ? dyn_cast<GlobalAddressSDNode>(W.getOperand(0))
+                    : nullptr;
+      if (!G || (C && G->getTargetFlags() != C166::MO_SOF))
+        continue;
+      Base = Sum.getOperand(1 - I);
+      Offset = CurDAG->getTargetGlobalAddress(G->getGlobal(), DL, MVT::i16,
+                                              G->getOffset() + C,
+                                              G->getTargetFlags());
+      return true;
+    }
+  }
+  if (PlusConst && !isa<ConstantSDNode>(Addr.getOperand(0)) &&
+      onlyFarAddress(Addr, false)) {
     Base = Addr.getOperand(0);
     Offset = CurDAG->getTargetConstant(
         Addr.getConstantOperandVal(1) & 0xFFFF, DL, MVT::i16);

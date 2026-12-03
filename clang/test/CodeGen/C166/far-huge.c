@@ -34,10 +34,10 @@ const char _huge *next(const char _huge *p, long n) { return p + n; }
 // CHECK:       MOV R5, [R12+#65024]
 void _huge *tohuge(void *p) { return p; }
 
+// A constant segment: EXTS #seg, no register for it.
 // CHECK-LABEL: _flash:
-// CHECK:       MOV [[SEG:R[0-9]+]], #8
 // CHECK:       MOV [[OFF:R[0-9]+]], #4096
-// CHECK-NEXT:  EXTS [[SEG]], #1
+// CHECK-NEXT:  EXTS #8H, #1
 // CHECK-NEXT:  MOV R4, {{\[}}[[OFF]]{{\]}}
 unsigned flash(void) { return *(const unsigned _huge *)_mkhp(0x1000, 8); }
 

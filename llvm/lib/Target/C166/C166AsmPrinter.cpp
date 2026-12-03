@@ -46,6 +46,17 @@ using namespace llvm;
 
 namespace {
 
+/// A load or store through a _far/_huge pointer (FLD*, FST*) or of a named
+/// _far/_huge variable (FLDA*, FSTA*): whether it is EXTP rather than EXTS,
+/// its segment or page (a register, or the variable for a named one), and
+/// how many instructions it prints (a byte load extends after the MOVB).
+struct FarAccess {
+  bool Far;
+  const MachineOperand *Seg;
+  bool Named;
+  unsigned Count;
+};
+
 class C166AsmPrinter : public AsmPrinter {
   /// Names defined elsewhere that this module uses, as "name : TYPE".
   SetVector<std::string, std::vector<std::string>, std::set<std::string>>
@@ -92,6 +103,7 @@ public:
 
 private:
   MCSymbol *symbolFor(const GlobalValue *GV);
+  bool sameSegment(const FarAccess &A, const FarAccess &B) const;
   void emitFarExt(const MachineInstr *MI);
   void emitExtr(const MachineInstr *MI);
   MCOperand lowerOperand(const MachineOperand &MO);
@@ -105,6 +117,7 @@ private:
   std::optional<unsigned> flagsAlreadySet(const MachineInstr *MI) const;
   std::optional<unsigned> carryAlreadySet(const MachineInstr *MI) const;
   std::optional<unsigned> compareAlreadyMade(const MachineInstr *MI) const;
+  bool byteFlagsSet(const MachineInstr *MI) const;
   const MachineInstr *stepFor(const MachineInstr *Branch) const;
   bool stepAbsorbed(const MachineInstr *Step) const;
   // A branch on the overflow of the SADDO/SSUBO just printed, which is
@@ -362,6 +375,26 @@ static const MachineInstr *prevReal(const MachineInstr *MI) {
   while (P && P->isDebugInstr())
     P = P->getPrevNode();
   return P;
+}
+
+/// Whether a BRCCB of a byte for = or != 0 needs no CMPB: the MOVB that
+/// read the byte straight before has set Z from it.
+bool C166AsmPrinter::byteFlagsSet(const MachineInstr *MI) const {
+  if (MI->getOpcode() != C166::BRCCBri || !MI->getOperand(1).isImm() ||
+      (MI->getOperand(1).getImm() & 0xFF) != 0)
+    return false;
+  unsigned Cond = MI->getOperand(2).getImm();
+  const MachineInstr *Prev = prevReal(MI);
+  if ((Cond != C166CC::EQ && Cond != C166CC::NE) || !Prev)
+    return false;
+  switch (Prev->getOpcode()) {
+  case C166::MOVBrm: case C166::MOVBra: case C166::MOVBrind:
+  case C166::MOVBrpi: case C166::FLDhba: case C166::FLDfba:
+  case C166::FLDIhba: case C166::FLDIfba:
+    return Prev->getOperand(0).getReg() == MI->getOperand(0).getReg();
+  default:
+    return false;
+  }
 }
 
 /// For BRCC a, b, cc: the condition to jump on without the CMP when an
@@ -652,7 +685,8 @@ C166AsmPrinter::compareAlreadyMade(const MachineInstr *MI) const {
       return std::nullopt;
   // That BRCC must have printed its CMP: not after an operation whose flags
   // it reused, and not as the jump on an overflow bit.
-  if (flagsAlreadySet(&*T) || carryAlreadySet(&*T) || stepFor(&*T))
+  if (flagsAlreadySet(&*T) || carryAlreadySet(&*T) || stepFor(&*T) ||
+      byteFlagsSet(&*T))
     return std::nullopt;
   for (const MachineInstr &I : *Pred)
     switch (I.getOpcode()) {
@@ -869,42 +903,66 @@ void C166AsmPrinter::overflowBit(const MachineInstr *MI, unsigned OvIdx) {
 }
 
 namespace {
-/// A load or store through a _far/_huge pointer (FLD*, FST*): whether it
-/// is EXTP rather than EXTS, its segment or page register, and how many
-/// instructions it prints (a byte load extends after the MOVB).
-struct FarAccess {
-  bool Far;
-  Register Seg;
-  unsigned Count;
-};
 std::optional<FarAccess> farAccess(const MachineInstr &MI) {
+  auto Get = [&](bool Far, unsigned SegIdx, unsigned Count = 1,
+                 bool Named = false) {
+    return FarAccess{Far, &MI.getOperand(SegIdx), Named, Count};
+  };
   switch (MI.getOpcode()) {
   // Memory operands through a far pointer: (.., ptr, seg, far, ..).
   case C166::BRCCfi: case C166::BRCCBfi:
-    return FarAccess{MI.getOperand(3).getImm() != 0, MI.getOperand(2).getReg(),
-                     1};
+    return Get(MI.getOperand(3).getImm() != 0, 2);
   case C166::ADDfi: case C166::SUBfi: case C166::ANDfi: case C166::ORfi:
   case C166::XORfi:
-    return FarAccess{MI.getOperand(4).getImm() != 0, MI.getOperand(3).getReg(),
-                     1};
+    return Get(MI.getOperand(4).getImm() != 0, 3);
   case C166::FLDhw: case C166::FLDhba: case C166::FSThw: case C166::FSThb:
-    return FarAccess{false, MI.getOperand(3).getReg(), 1};
+    return Get(false, 3);
   case C166::FLDfw: case C166::FLDfba: case C166::FSTfw: case C166::FSTfb:
-    return FarAccess{true, MI.getOperand(3).getReg(), 1};
+    return Get(true, 3);
   case C166::FLDhbz: case C166::FLDhbs:
-    return FarAccess{false, MI.getOperand(3).getReg(), 2};
+    return Get(false, 3, 2);
   case C166::FLDfbz: case C166::FLDfbs:
-    return FarAccess{true, MI.getOperand(3).getReg(), 2};
+    return Get(true, 3, 2);
+  case C166::FLDIhw: case C166::FLDIhba: case C166::FSTIhw: case C166::FSTIhb:
+    return Get(false, 3);
+  case C166::FLDIfw: case C166::FLDIfba: case C166::FSTIfw: case C166::FSTIfb:
+    return Get(true, 3);
+  case C166::FLDIhbz: case C166::FLDIhbs:
+    return Get(false, 3, 2);
+  case C166::FLDIfbz: case C166::FLDIfbs:
+    return Get(true, 3, 2);
+  case C166::FLDAhw: case C166::FLDAhbz: case C166::FLDAhbs:
+  case C166::FSTAhw: case C166::FSTAhb:
+    return Get(false, 1, 1, true);
+  case C166::FLDAfw: case C166::FLDAfbz: case C166::FLDAfbs:
+  case C166::FSTAfw: case C166::FSTAfb:
+    return Get(true, 1, 1, true);
   default:
     return std::nullopt;
   }
 }
 } // namespace
 
-/// EXTS Rseg, #n (EXTP Rpag, #n) before a _far/_huge access, unless an
-/// earlier one covers it. It covers the accesses right after it with the
-/// same register, and those with register-only instructions between them,
-/// as long as none of them changes it and the last one is at most the
+/// Whether accesses A and B are in the same segment (page). Accesses to one
+/// variable are, unless it may cross a segment (huge model, not _shuge).
+bool C166AsmPrinter::sameSegment(const FarAccess &A, const FarAccess &B) const {
+  const MachineOperand &X = *A.Seg, &Y = *B.Seg;
+  if (A.Far != B.Far || X.isReg() != Y.isReg())
+    return false;
+  if (X.isReg())
+    return X.getReg() == Y.getReg();
+  if (X.isImm() || Y.isImm())
+    return X.isImm() && Y.isImm() && X.getImm() == Y.getImm();
+  if (!X.isGlobal() || !Y.isGlobal() || X.getGlobal() != Y.getGlobal())
+    return false;
+  return A.Far || !C166::hugeModel(TM) || X.getGlobal()->getAddressSpace() == 5;
+}
+
+/// EXTS Rseg, #n (EXTP Rpag, #n), or EXTS #SEG x, #n (EXTP #PAG x, #n) for
+/// a named variable, before a _far/_huge access, unless an earlier one
+/// covers it. It covers the accesses right after it in the same segment,
+/// and those with register-only instructions between them, as long as none
+/// of them changes the segment register and the last one is at most the
 /// fourth instruction.
 void C166AsmPrinter::emitFarExt(const MachineInstr *MI) {
   if (ExtCovered) {
@@ -913,11 +971,12 @@ void C166AsmPrinter::emitFarExt(const MachineInstr *MI) {
   }
   const TargetRegisterInfo *TRI = MF->getSubtarget().getRegisterInfo();
   FarAccess A = *farAccess(*MI);
+  Register SegReg = A.Seg->isReg() ? A.Seg->getReg() : Register();
   unsigned N = 1, Used = A.Count, Pending = 0;
   const MachineInstr *Prev = MI;
   // An instruction between two accesses that the sequence may cover: one
-  // printed instruction on registers only (no memory, MDL/MDH or jump),
-  // which leaves the segment register alone.
+  // printed instruction on registers only (no memory, MDL/MDH, ESFR or
+  // jump), which leaves the segment register alone.
   auto Plain = [&](const MachineInstr &I) {
     return !I.isPseudo() && !I.mayLoadOrStore() && !I.isBranch() &&
            !I.isCall() && !I.isReturn() && !I.hasUnmodeledSideEffects() &&
@@ -925,7 +984,13 @@ void C166AsmPrinter::emitFarExt(const MachineInstr *MI) {
            !I.readsRegister(C166::MDH, TRI) &&
            !I.modifiesRegister(C166::MDL, TRI) &&
            !I.modifiesRegister(C166::MDH, TRI) &&
-           !I.modifiesRegister(A.Seg, TRI) && !I.isInlineAsm();
+           !(SegReg && I.modifiesRegister(SegReg, TRI)) && !I.isInlineAsm() &&
+           !C166InstrInfo::needsEXTR(I) && !stepAbsorbed(&I);
+  };
+  // A load into the segment register ends the run.
+  auto LoadsSeg = [&](const MachineInstr &I) {
+    return SegReg && I.getNumExplicitDefs() && I.getOperand(0).isReg() &&
+           TRI->regsOverlap(I.getOperand(0).getReg(), SegReg);
   };
   for (const MachineInstr *Next = MI->getNextNode(); Next;
        Next = Next->getNextNode()) {
@@ -933,20 +998,12 @@ void C166AsmPrinter::emitFarExt(const MachineInstr *MI) {
       continue;
     std::optional<FarAccess> B = farAccess(*Next);
     if (!B) {
-      if (!Plain(*Next) || Used + Pending + 2 > 4)
-        break;
-      // A load into the segment register before it ends the run too.
-      if (Prev->getNumExplicitDefs() && Prev->getOperand(0).isReg() &&
-          TRI->regsOverlap(Prev->getOperand(0).getReg(), A.Seg))
+      if (!Plain(*Next) || Used + Pending + 2 > 4 || LoadsSeg(*Prev))
         break;
       ++Pending;
       continue;
     }
-    if (B->Far != A.Far || B->Seg != A.Seg || Used + Pending + 1 > 4)
-      break;
-    // A load into the segment register ends the run.
-    if (Prev->getNumExplicitDefs() && Prev->getOperand(0).isReg() &&
-        TRI->regsOverlap(Prev->getOperand(0).getReg(), A.Seg))
+    if (!sameSegment(A, *B) || Used + Pending + 1 > 4 || LoadsSeg(*Prev))
       break;
     N = Used + Pending + 1;
     Used += Pending + B->Count;
@@ -954,8 +1011,13 @@ void C166AsmPrinter::emitFarExt(const MachineInstr *MI) {
     ++ExtCovered;
     Prev = Next;
   }
-  emit(A.Far ? C166::EXTPr : C166::EXTSr,
-       {MCOperand::createReg(A.Seg), MCOperand::createImm(N)});
+  MCOperand Seg = lowerOperand(*A.Seg);
+  if (A.Named)
+    Seg = MCOperand::createExpr(MCSpecifierExpr::create(
+        Seg.getExpr(), A.Far ? C166MCExpr::PAG : C166MCExpr::SEG, OutContext));
+  unsigned Opc = Seg.isReg() ? (A.Far ? C166::EXTPr : C166::EXTSr)
+                             : (A.Far ? C166::EXTPi : C166::EXTSi);
+  emit(Opc, {Seg, MCOperand::createImm(N)});
 }
 
 /// EXTR #n before an instruction that reaches an ESFR by a short operand,
@@ -1042,9 +1104,14 @@ bool C166AsmPrinter::expandPseudo(const MachineInstr *MI) {
   case C166::BRCCBrr:
   case C166::BRCCBri:
   case C166::BRCCBra: {
-    // The compare the block before has just made is left out.
+    // The compare the block before has just made is left out, and so is a
+    // test for 0 of a byte just read.
     if (std::optional<unsigned> CC = compareAlreadyMade(MI)) {
       emit(C166::JMPcc, {MCOperand::createImm(*CC), Op(3)});
+      return true;
+    }
+    if (byteFlagsSet(MI)) {
+      emit(C166::JMPcc, {Op(2), Op(3)});
       return true;
     }
     unsigned Cmp = MI->getOpcode() == C166::BRCCra    ? C166::CMPra
@@ -1088,16 +1155,22 @@ bool C166AsmPrinter::expandPseudo(const MachineInstr *MI) {
   }
   case C166::FLDhw: case C166::FLDhbz: case C166::FLDhbs:
   case C166::FLDfw: case C166::FLDfbz: case C166::FLDfbs:
-  case C166::FLDhba: case C166::FLDfba: {
+  case C166::FLDhba: case C166::FLDfba:
+  case C166::FLDIhw: case C166::FLDIhbz: case C166::FLDIhbs:
+  case C166::FLDIfw: case C166::FLDIfbz: case C166::FLDIfbs:
+  case C166::FLDIhba: case C166::FLDIfba: {
     unsigned Opc = MI->getOpcode();
     emitFarExt(MI);
-    if (Opc == C166::FLDhw || Opc == C166::FLDfw) {
+    if (Opc == C166::FLDhw || Opc == C166::FLDfw || Opc == C166::FLDIhw ||
+        Opc == C166::FLDIfw) {
       emit(C166::MOVrm, {Op(0), Op(1), Op(2)});
-    } else if (Opc == C166::FLDhba || Opc == C166::FLDfba) {
+    } else if (Opc == C166::FLDhba || Opc == C166::FLDfba ||
+               Opc == C166::FLDIhba || Opc == C166::FLDIfba) {
       emit(C166::MOVBrm, {Op(0), Op(1), Op(2)});
     } else {
       emit(C166::MOVBrm, {Op(0), Op(1), Op(2)});
-      bool Signed = Opc == C166::FLDhbs || Opc == C166::FLDfbs;
+      bool Signed = Opc == C166::FLDhbs || Opc == C166::FLDfbs ||
+                    Opc == C166::FLDIhbs || Opc == C166::FLDIfbs;
       emit(Signed ? C166::MOVBS : C166::MOVBZ, {Op(0), Op(0)});
     }
     return true;
@@ -1108,20 +1181,12 @@ bool C166AsmPrinter::expandPseudo(const MachineInstr *MI) {
   case C166::FLDAfw: case C166::FLDAfbz: case C166::FLDAfbs:
   case C166::FSTAhw: case C166::FSTAhb: case C166::FSTAfw: case C166::FSTAfb: {
     unsigned Opc = MI->getOpcode();
-    bool Store = Opc == C166::FSTAhw || Opc == C166::FSTAhb ||
-                 Opc == C166::FSTAfw || Opc == C166::FSTAfb;
     bool Far = Opc == C166::FLDAfw || Opc == C166::FLDAfbz ||
                Opc == C166::FLDAfbs || Opc == C166::FSTAfw ||
                Opc == C166::FSTAfb;
-    const MCExpr *Sym = Op(Store ? 1 : 1).getExpr();
-    auto Spec = [&](C166MCExpr::Specifier S) {
-      return MCOperand::createExpr(
-          MCSpecifierExpr::create(Sym, S, OutContext));
-    };
-    emit(Far ? C166::EXTPi : C166::EXTSi,
-         {Spec(Far ? C166MCExpr::PAG : C166MCExpr::SEG),
-          MCOperand::createImm(1)});
-    MCOperand Addr = Spec(Far ? C166MCExpr::POF : C166MCExpr::SOF);
+    emitFarExt(MI);
+    MCOperand Addr = MCOperand::createExpr(MCSpecifierExpr::create(
+        Op(1).getExpr(), Far ? C166MCExpr::POF : C166MCExpr::SOF, OutContext));
     switch (Opc) {
     case C166::FLDAhw: case C166::FLDAfw:
       emit(C166::MOVra, {Op(0), Addr});
@@ -1141,10 +1206,12 @@ bool C166AsmPrinter::expandPseudo(const MachineInstr *MI) {
     }
     return true;
   }
-  case C166::FSThw: case C166::FSThb: case C166::FSTfw: case C166::FSTfb: {
+  case C166::FSThw: case C166::FSThb: case C166::FSTfw: case C166::FSTfb:
+  case C166::FSTIhw: case C166::FSTIhb: case C166::FSTIfw: case C166::FSTIfb: {
     unsigned Opc = MI->getOpcode();
     emitFarExt(MI);
-    bool Word = Opc == C166::FSThw || Opc == C166::FSTfw;
+    bool Word = Opc == C166::FSThw || Opc == C166::FSTfw ||
+                Opc == C166::FSTIhw || Opc == C166::FSTIfw;
     emit(Word ? C166::MOVmr : C166::MOVBmr, {Op(1), Op(2), Op(0)});
     return true;
   }

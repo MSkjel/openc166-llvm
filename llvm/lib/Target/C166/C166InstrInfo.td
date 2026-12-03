@@ -648,6 +648,22 @@ foreach sp = ["h", "f"] in {
 }
 }
 }
+// The same with a constant segment or page, #SEG x or a number: EXTS #seg,
+// #1 without a register for it.
+let Defs = [PSW] in {
+let mayLoad = 1 in
+foreach sp = ["h", "f"] in {
+  def FLDI#sp#w  : C166Pseudo<(outs GPR:$rd), (ins memop:$off, absaddr:$seg), "", []>;
+  def FLDI#sp#bz : C166Pseudo<(outs GPRL:$rd), (ins memop:$off, absaddr:$seg), "", []>;
+  def FLDI#sp#bs : C166Pseudo<(outs GPRL:$rd), (ins memop:$off, absaddr:$seg), "", []>;
+  def FLDI#sp#ba : C166Pseudo<(outs GPRL:$rd), (ins memop:$off, absaddr:$seg), "", []>;
+}
+let mayStore = 1 in
+foreach sp = ["h", "f"] in {
+  def FSTI#sp#w : C166Pseudo<(outs), (ins GPR:$v, memop:$off, absaddr:$seg), "", []>;
+  def FSTI#sp#b : C166Pseudo<(outs), (ins GPRL:$v, memop:$off, absaddr:$seg), "", []>;
+}
+}
 def EXTSr : C166Inst<2, (outs), (ins GPR:$seg, imm16:$n), "EXTS\t$seg, #$n", []>;
 def EXTSi : C166Inst<4, (outs), (ins absaddr:$seg, imm16:$n), "EXTS\t#$seg, #$n", []>;
 def EXTPi : C166Inst<4, (outs), (ins absaddr:$pag, imm16:$n), "EXTP\t#$pag, #$n", []>;
@@ -702,6 +718,38 @@ def : Pat<(C166farst GPR:$v, faraddr:$o, GPR:$s, (i16 1)),
           (FSTfw GPR:$v, faraddr:$o, GPR:$s)>;
 def : Pat<(C166farst GPR:$v, faraddr:$o, GPR:$s, (i16 3)),
           (FSTfb GPR:$v, faraddr:$o, GPR:$s)>;
+
+// A segment or page that is a constant: SEG x or PAG x, or a number.
+def farseg : PatLeaf<(tglobaladdr), [{
+  unsigned F = cast<GlobalAddressSDNode>(N)->getTargetFlags();
+  return F == C166::MO_SEG || F == C166::MO_PAG;
+}]>;
+def farsegimm : ImmLeaf<i16, [{ return Imm >= 0 && Imm < 256; }]>;
+multiclass FarLdConstSeg<int mode, Instruction I> {
+  def : Pat<(C166farld faraddr:$o, (C166Wrapper farseg:$s), (i16 mode)),
+            (I faraddr:$o, tglobaladdr:$s)>;
+  def : Pat<(C166farld faraddr:$o, farsegimm:$s, (i16 mode)),
+            (I faraddr:$o, imm:$s)>;
+}
+multiclass FarStConstSeg<int mode, Instruction I> {
+  def : Pat<(C166farst GPR:$v, faraddr:$o, (C166Wrapper farseg:$s),
+                       (i16 mode)),
+            (I GPR:$v, faraddr:$o, tglobaladdr:$s)>;
+  def : Pat<(C166farst GPR:$v, faraddr:$o, farsegimm:$s, (i16 mode)),
+            (I GPR:$v, faraddr:$o, imm:$s)>;
+}
+defm : FarLdConstSeg<0, FLDIhw>;
+defm : FarLdConstSeg<2, FLDIhbz>;
+defm : FarLdConstSeg<4, FLDIhbs>;
+defm : FarLdConstSeg<6, FLDIhba>;
+defm : FarLdConstSeg<1, FLDIfw>;
+defm : FarLdConstSeg<3, FLDIfbz>;
+defm : FarLdConstSeg<5, FLDIfbs>;
+defm : FarLdConstSeg<7, FLDIfba>;
+defm : FarStConstSeg<0, FSTIhw>;
+defm : FarStConstSeg<2, FSTIhb>;
+defm : FarStConstSeg<1, FSTIfw>;
+defm : FarStConstSeg<3, FSTIfb>;
 
 //===----------------------------------------------------------------------===//
 // Multiply and divide through MDH:MDL. Each is one pseudo instruction until

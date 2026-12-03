@@ -45,6 +45,7 @@ BitVector C166RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   Reserved.set(C166::PSW);
   Reserved.set(C166::MDL);
   Reserved.set(C166::MDH);
+  Reserved.set(C166::MDC);
   return Reserved;
 }
 

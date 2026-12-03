@@ -410,6 +410,17 @@ unsigned C166InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     const MachineOperand &D = MI.getOperand(2);
     return 2 + (D.isImm() && D.getImm() == 0 ? 2 : 4) + 2;
   }
+  // EXTS #seg / EXTP #pag.
+  case C166::FLDIhw: case C166::FLDIfw: case C166::FLDIhba: case C166::FLDIfba:
+  case C166::FSTIhw: case C166::FSTIhb: case C166::FSTIfw: case C166::FSTIfb: {
+    const MachineOperand &D = MI.getOperand(2);
+    return 4 + (D.isImm() && D.getImm() == 0 ? 2 : 4);
+  }
+  case C166::FLDIhbz: case C166::FLDIhbs: case C166::FLDIfbz:
+  case C166::FLDIfbs: {
+    const MachineOperand &D = MI.getOperand(2);
+    return 4 + (D.isImm() && D.getImm() == 0 ? 2 : 4) + 2;
+  }
   case C166::FLDAhw: case C166::FLDAhbz: case C166::FLDAhbs:
   case C166::FLDAfw: case C166::FLDAfbz: case C166::FLDAfbs:
   case C166::FSTAhw: case C166::FSTAhb: case C166::FSTAfw: case C166::FSTAfb:

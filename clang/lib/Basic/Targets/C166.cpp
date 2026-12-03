@@ -12,12 +12,21 @@
 using namespace clang;
 using namespace clang::targets;
 
+// The multiply/divide unit's registers as clobbers: an interrupt function
+// saves them only when something in it changes them.
 const char *const C166TargetInfo::GCCRegNames[] = {
-    "r0", "r1", "r2",  "r3",  "r4",  "r5",  "r6",  "r7",
-    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+    "r0",  "r1",  "r2",  "r3",  "r4",  "r5",  "r6",  "r7",  "r8", "r9",
+    "r10", "r11", "r12", "r13", "r14", "r15", "MDL", "MDH", "MDC"};
+
+const TargetInfo::GCCRegAlias C166TargetInfo::GCCRegAliases[] = {
+    {{"mdl"}, "MDL"}, {{"mdh"}, "MDH"}, {{"mdc"}, "MDC"}};
 
 ArrayRef<const char *> C166TargetInfo::getGCCRegNames() const {
   return llvm::ArrayRef(GCCRegNames);
+}
+
+ArrayRef<TargetInfo::GCCRegAlias> C166TargetInfo::getGCCRegAliases() const {
+  return llvm::ArrayRef(GCCRegAliases);
 }
 
 void C166TargetInfo::getTargetDefines(const LangOptions &Opts,

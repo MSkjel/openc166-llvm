@@ -54,9 +54,11 @@ def PSW : C166Reg<0, "PSW">;
 // PSW.6, which TASKING returns a bit result in. Apart from PSW, since no
 // flag-setting instruction changes it.
 def USR0 : C166Reg<0, "USR0">;
-// Multiply/divide registers.
+// Multiply/divide registers and the unit's control register (an inline
+// assembly clobber).
 def MDL : C166Reg<0, "MDL">;
 def MDH : C166Reg<0, "MDH">;
+def MDC : C166Reg<0, "MDC">;
 
 // Allocation order: caller-saved registers first (TASKING: R1-R5, R10-R15),
 // then the callee-saved R6-R9. R0 is the user stack pointer and reserved.
@@ -81,7 +83,7 @@ def CCR : RegisterClass<"C166", [i16], 16, (add PSW)> {
   let isAllocatable = 0;
 }
 
-def MDR : RegisterClass<"C166", [i16], 16, (add MDL, MDH)> {
+def MDR : RegisterClass<"C166", [i16], 16, (add MDL, MDH, MDC)> {
   let CopyCost = -1;
   let isAllocatable = 0;
 }

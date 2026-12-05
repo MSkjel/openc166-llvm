@@ -317,23 +317,41 @@ static bool memIncrementsFolded(MachineFunction &MF,
 }
 
 /// JMP cc_UC to a block that only returns: the return itself (RET, RETS
-/// or RETI; 2 bytes, where JMP takes 4, and no jump at run time).
-static bool returnJumps(MachineFunction &MF, const TargetInstrInfo *TII) {
+/// or RETI; 2 bytes, where JMP takes 4, and no jump at run time). Before
+/// branch relaxation also a short epilogue (MaxInstrs: two restores and the
+/// return, at most 4 bytes more than the JMPR it replaces).
+static bool returnJumps(MachineFunction &MF, const TargetInstrInfo *TII,
+                        unsigned MaxInstrs) {
   bool Changed = false;
+  SmallPtrSet<MachineBasicBlock *, 4> Copied;
   for (MachineBasicBlock &MBB : MF) {
     MachineBasicBlock::iterator T = MBB.getLastNonDebugInstr();
     if (T == MBB.end() || T->getOpcode() != C166::JMP ||
         !T->getOperand(0).isMBB())
       continue;
     MachineBasicBlock *Dest = T->getOperand(0).getMBB();
-    MachineBasicBlock::iterator R = Dest->getFirstNonDebugInstr();
-    if (R == Dest->end() || !R->isReturn() || std::next(R) != Dest->end())
+    if (Dest == &MBB || !Dest->succ_empty())
       continue;
-    MBB.insert(T, MF.CloneMachineInstr(&*R));
+    SmallVector<const MachineInstr *, 4> Tail;
+    for (const MachineInstr &I : *Dest)
+      if (!I.isDebugInstr())
+        Tail.push_back(&I);
+    if (Tail.empty() || Tail.size() > MaxInstrs || !Tail.back()->isReturn() ||
+        any_of(Tail, [](const MachineInstr *I) {
+          return I->isNotDuplicable() || I->isInlineAsm();
+        }))
+      continue;
+    for (const MachineInstr *I : Tail)
+      MBB.insert(T, MF.CloneMachineInstr(I));
     T->eraseFromParent();
     MBB.removeSuccessor(Dest);
+    Copied.insert(Dest);
     Changed = true;
   }
+  // A return block only jumps reached is left to none.
+  for (MachineBasicBlock *B : Copied)
+    if (B->pred_empty() && B != &MF.front())
+      B->eraseFromParent();
   return Changed;
 }
 
@@ -343,7 +361,8 @@ bool C166DeadExtends::runOnMachineFunction(MachineFunction &MF) {
   const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
   bool Changed = memIncrements(MF, TRI);
   Changed |= memIncrementsFolded(MF, TRI);
-  Changed |= returnJumps(MF, MF.getSubtarget().getInstrInfo());
+  Changed |= returnJumps(MF, MF.getSubtarget().getInstrInfo(),
+                         MF.getFunction().hasMinSize() ? 1 : 3);
   for (MachineBasicBlock &MBB : MF)
     for (MachineInstr &MI : make_early_inc_range(MBB)) {
       if (MI.getOpcode() != C166::MOVBZ && MI.getOpcode() != C166::MOVBS)
@@ -378,7 +397,7 @@ public:
   C166ReturnJumps() : MachineFunctionPass(ID) {}
   StringRef getPassName() const override { return "C166 jumps to returns"; }
   bool runOnMachineFunction(MachineFunction &MF) override {
-    return returnJumps(MF, MF.getSubtarget().getInstrInfo());
+    return returnJumps(MF, MF.getSubtarget().getInstrInfo(), 1);
   }
 };
 } // namespace

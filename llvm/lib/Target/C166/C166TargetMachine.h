@@ -39,6 +39,13 @@ public:
 
   TargetTransformInfo getTargetTransformInfo(const Function &F) const override;
 
+  /// Interprocedural register allocation: a call to a function of the module
+  /// compiled before keeps values in the registers it leaves alone (16
+  /// registers; saves and spills go to the user stack).
+  bool useIPRA() const override {
+    return getOptLevel() != CodeGenOptLevel::None;
+  }
+
   TargetLoweringObjectFile *getObjFileLowering() const override {
     return TLOF.get();
   }

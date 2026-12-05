@@ -32,6 +32,12 @@ public:
 
   void determineCalleeSaves(MachineFunction &MF, BitVector &SavedRegs,
                             RegScavenger *RS) const override;
+  /// With IPRA, every function still saves R6..R9 it changes: a local one
+  /// that left them to its callers would make a caller that calls it only
+  /// on a rare path save them on every call (no shrink-wrapping).
+  bool isProfitableForNoCSROpt(const Function &F) const override {
+    return false;
+  }
 
   bool spillCalleeSavedRegisters(MachineBasicBlock &MBB,
                                  MachineBasicBlock::iterator MI,

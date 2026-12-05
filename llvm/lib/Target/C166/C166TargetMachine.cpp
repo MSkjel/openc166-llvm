@@ -408,6 +408,11 @@ public:
       // become branches.
       addPass(createC166WideCompares());
       addPass(createC166OverflowSelect());
+      // The constant part of an array index into the displacement
+      // ([Rw+#SOF (x+2s)]), so that the index it is added to is all a
+      // conditional step changes (a search step: OR i, #s on its path).
+      addPass(createSeparateConstOffsetFromGEPPass());
+      addPass(createEarlyCSEPass());
     }
     // At every optimisation level: the library calls it replaces are not
     // there without the C runtime. Before CodeGenPrepare, which drops the

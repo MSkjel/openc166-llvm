@@ -51,7 +51,7 @@ define i16 @hpair() addrspace(3) {
 
 ; CHECK-LABEL: _pair?F PROC FAR
 ; CHECK:      SHL R12, #1
-; CHECK-NEXT: EXTS #SEG (_cal+32), #2
+; CHECK-NEXT: EXTS #SEG _cal, #2
 ; CHECK-NEXT: MOV R5, [R12+#SOF (_cal+32)]
 ; CHECK-NEXT: MOV R4, [R12+#SOF (_cal+34)]
 ; CHECK-NEXT: ADD R4, R5
@@ -66,7 +66,7 @@ define i16 @pair(i16 %i) addrspace(3) {
 
 ; CHECK-LABEL: _store?F PROC FAR
 ; CHECK:      SHL R12, #1
-; CHECK-NEXT: EXTS #SEG (_cal+32), #1
+; CHECK-NEXT: EXTS #SEG _cal, #1
 ; CHECK-NEXT: MOV [R12+#SOF (_cal+32)], R13
 define void @store(i16 %i, i16 %v) addrspace(3) {
   %p = getelementptr inbounds [2 x i8], ptr addrspace(5) getelementptr (i8, ptr addrspace(5) @cal, i16 32), i16 %i

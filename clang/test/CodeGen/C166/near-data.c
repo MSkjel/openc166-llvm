@@ -26,6 +26,6 @@ int rd(void) { return var + *pv; }
 int *addr(void) { return &var; }
 
 // CHECK: DW NOF _var
-// CHECK: DW NOF (_tab+1)
+// CHECK: DW NOF _tab+1
 // TINY:  DW _var
 // TINY:  DW _tab+1

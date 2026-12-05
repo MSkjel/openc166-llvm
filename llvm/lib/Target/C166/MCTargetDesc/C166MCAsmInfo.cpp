@@ -107,9 +107,23 @@ void C166MCAsmInfo::printSpecifierExpr(raw_ostream &OS,
   case C166MCExpr::PAG:
     OS << "PAG ";
     break;
-  case C166MCExpr::NOF:
+  case C166MCExpr::NOF: {
+    // A displacement: the near address of x, plus n in 16 bits, as
+    // (NOF x)+n. Loop strength reduction moves the base so that x+n may lie
+    // outside x's page, where NOF (x+n) has no near address.
     OS << "NOF ";
+    const auto *B = dyn_cast<MCBinaryExpr>(Expr.getSubExpr());
+    const auto *C = B ? dyn_cast<MCConstantExpr>(B->getRHS()) : nullptr;
+    if (B && B->getOpcode() == MCBinaryExpr::Add && C &&
+        isa<MCSymbolRefExpr>(B->getLHS())) {
+      printExpr(OS, *B->getLHS());
+      if (C->getValue() >= 0)
+        OS << '+';
+      OS << C->getValue();
+      return;
+    }
     break;
+  }
   default:
     llvm_unreachable("unknown C166 specifier");
   }

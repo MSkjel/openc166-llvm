@@ -46,12 +46,14 @@ public:
     return true;
   }
 
-  /// A word multiply by (2^n +- 1) << m: shifts and an add or subtract,
-  /// shorter than MOV #c / MUL / MOV MDL and without the MDU.
+  /// A multiply by (2^n +- 1) << m: shifts and an add or subtract, shorter
+  /// than MOV #c / MUL / MOV MDL and without the MDU; for a long, ADD/ADDC
+  /// (SUB/SUBC) in place of MULU, MUL and the MDL/MDH reads (a word widened
+  /// and times 3: 6 instructions, 12 states against 20).
   bool decomposeMulByConstant(LLVMContext &Context, EVT VT,
                               SDValue C) const override {
     auto *N = dyn_cast<ConstantSDNode>(C);
-    if (VT != MVT::i16 || !N)
+    if ((VT != MVT::i16 && VT != MVT::i32) || !N)
       return false;
     APInt M = N->getAPIntValue().abs();
     if (M.ule(2))

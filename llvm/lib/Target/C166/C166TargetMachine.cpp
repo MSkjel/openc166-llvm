@@ -32,6 +32,16 @@
 
 using namespace llvm;
 
+namespace {
+/// ELF sections, which the target streamer maps onto A166 sections. Module
+/// metadata (linker options, dependent libraries, the call graph profile of
+/// a profile-guided build: .cg_profile) has no A166 form and is left out.
+class C166TargetObjectFile : public TargetLoweringObjectFileELF {
+public:
+  void emitModuleMetadata(MCStreamer &Streamer, Module &M) const override {}
+};
+} // namespace
+
 C166TargetMachine::C166TargetMachine(const Target &T, const Triple &TT,
                                      StringRef CPU, StringRef FS,
                                      const TargetOptions &Options,
@@ -41,7 +51,7 @@ C166TargetMachine::C166TargetMachine(const Target &T, const Triple &TT,
     : CodeGenTargetMachineImpl(T, TT.computeDataLayout(Options.MCOptions.getABIName()), TT, CPU, FS, Options,
                                RM.value_or(Reloc::Static),
                                getEffectiveCodeModel(CM, CodeModel::Small), OL),
-      TLOF(std::make_unique<TargetLoweringObjectFileELF>()),
+      TLOF(std::make_unique<C166TargetObjectFile>()),
       Subtarget(TT, std::string(CPU), std::string(FS), *this) {
   // .addrsig is an ELF section that A166 has no syntax for.
   this->Options.EmitAddrsig = false;

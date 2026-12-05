@@ -2253,6 +2253,9 @@ C166TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
   // branch: one diamond with a PHI each, one compare.
   // What comes between (their constants) moves above the first.
   SmallVector<MachineInstr *, 4> Group{&MI}, Between, Hoist;
+  // Debug values between the selects go after their PHIs: with or without
+  // them, the same selects share a branch.
+  SmallVector<MachineInstr *, 4> Debug, DebugAfter;
   unsigned NOps = MI.getNumExplicitOperands();
   auto UsesGroup = [&](const MachineInstr &I) {
     for (const MachineOperand &O : I.uses())
@@ -2276,6 +2279,10 @@ C166TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
            C166CC::reverse(MI.getOperand(NOps - 1).getImm());
   };
   for (auto Next = std::next(MI.getIterator()); Next != MBB->end(); ++Next) {
+    if (Next->isDebugInstr()) {
+      Debug.push_back(&*Next);
+      continue;
+    }
     if (Next->getOpcode() != Opc) {
       if (Next->mayLoadOrStore() || Next->hasUnmodeledSideEffects() ||
           Next->isCall() || Next->isTerminator() || Next->isPHI() ||
@@ -2298,6 +2305,8 @@ C166TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
     Group.push_back(&*Next);
     Hoist.append(Between);
     Between.clear();
+    DebugAfter.append(Debug);
+    Debug.clear();
   }
   for (MachineInstr *H : Hoist)
     MBB->splice(MI.getIterator(), MBB, H->getIterator());
@@ -2365,6 +2374,8 @@ C166TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
         .addReg(G->getOperand(Sw ? 1 : 2).getReg())
         .addMBB(FalseMBB);
   }
+  for (MachineInstr *D : DebugAfter)
+    SinkMBB->splice(PhiAt, MBB, D->getIterator());
   for (MachineInstr *G : Group)
     G->eraseFromParent();
   return SinkMBB;

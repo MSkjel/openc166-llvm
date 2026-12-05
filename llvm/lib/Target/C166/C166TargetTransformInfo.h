@@ -25,7 +25,6 @@ class C166TTIImpl final : public BasicTTIImplBase<C166TTIImpl> {
 
   const C166Subtarget *ST;
   const C166TargetLowering *TLI;
-  bool OptSize;
 
   const C166Subtarget *getST() const { return ST; }
   const C166TargetLowering *getTLI() const { return TLI; }
@@ -33,16 +32,7 @@ class C166TTIImpl final : public BasicTTIImplBase<C166TTIImpl> {
 public:
   explicit C166TTIImpl(const C166TargetMachine *TM, const Function &F)
       : BaseT(TM, F.getDataLayout()), ST(TM->getSubtargetImpl(F)),
-        TLI(ST->getTargetLowering()), OptSize(F.hasOptSize()) {}
-
-  /// Optimising for size (-Os), a call is inlined only where that costs no
-  /// code, as -Oz does: a CALLS is one instruction, and a function inlined
-  /// at two call sites (whose own copy stays for the others) is all growth.
-  /// always_inline and the one call of a static function are inlined still.
-  /// The inliner asks the callee's TTI.
-  unsigned getInliningThresholdMultiplier() const override {
-    return OptSize ? 0 : 1;
-  }
+        TLI(ST->getTargetLowering()) {}
 
   /// Keep a loop as it is where LSR's own cost model finds its solution
   /// worse: with 16 registers and no scaled addressing, a second induction

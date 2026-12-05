@@ -6,11 +6,12 @@
 target datalayout = "e-m:o-p:16:16-p1:32:16-p2:32:16-p3:32:16-p4:16:16-i32:16-i64:16-f32:16-f64:16-a:8-n8:16-S16"
 
 ; Bit 31 of an unsigned 16 x 16 product, which InstCombine writes as
-; p <s -131070 from p's range: JB on the high word.
+; p <s -131070 from p's range: JNB on the high word (the constant on the
+; other side).
 ; CHECK-LABEL: _q15:
 ; CHECK: MULU
 ; CHECK-NOT: CMP
-; CHECK: JB {{R[0-9]+}}.15,
+; CHECK: JNB {{R[0-9]+}}.15,
 define i16 @q15(i16 %a, i16 %b) {
   %az = zext i16 %a to i32
   %bz = zext i16 %b to i32

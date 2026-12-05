@@ -19,7 +19,10 @@
 // quotient an assumption bounds so becomes a call to __c166_divlu_q
 // (_r, and __c166_divl_q/_r signed), which LowerCall turns into one
 // C166ISD::DIVL node: a quotient and a remainder of the same operands share
-// it, and nothing in the C runtime is called. Without the assumption (at
+// it, and nothing in the C runtime is called. The divisor is any value known
+// to fit 16 bits (a char extended, a constant); with a constant one the
+// bound may sit on x instead (InstCombine moves it there: x / 3 fits when
+// -98307 < x < 98304). Without the assumption (at
 // -O0, where the values go through memory) the division stays a library
 // call, which gives the same result whenever the quotient fits.
 //
@@ -63,16 +66,28 @@ public:
 char C166DivL::ID = 0;
 
 /// The 16-bit divisor that D extends (or a constant that fits), or null.
-static Value *divisor16(Value *D, bool Signed, IRBuilder<> &B) {
+/// A divisor known to fit some other way (zext i8 y, y & 0FFH) is D
+/// truncated, an instruction made at B's point and added to Made.
+static Value *divisor16(Value *D, bool Signed, IRBuilder<> &B,
+                        SmallVectorImpl<Instruction *> &Made) {
   Value *Y;
-  if (Signed ? match(D, m_SExt(m_Value(Y))) : match(D, m_ZExt(m_Value(Y))))
-    return Y->getType()->isIntegerTy(16) ? Y : nullptr;
+  if ((Signed ? match(D, m_SExt(m_Value(Y))) : match(D, m_ZExt(m_Value(Y)))) &&
+      Y->getType()->isIntegerTy(16))
+    return Y;
   if (auto *C = dyn_cast<ConstantInt>(D)) {
     const APInt &V = C->getValue();
     if (Signed ? V.isSignedIntN(16) : V.isIntN(16))
       return B.getInt16(V.trunc(16).getZExtValue());
+    return nullptr;
   }
-  return nullptr;
+  auto *I = dyn_cast<Instruction>(B.GetInsertPoint());
+  const DataLayout &DL = B.GetInsertBlock()->getDataLayout();
+  if (Signed ? ComputeNumSignBits(D, DL, nullptr, I) <= 16
+             : computeKnownBits(D, DL, nullptr, I).countMinLeadingZeros() < 16)
+    return nullptr;
+  auto *T = cast<Instruction>(B.CreateTrunc(D, B.getInt16Ty()));
+  Made.push_back(T);
+  return T;
 }
 
 /// Whether a branch that leads to BB tests y > x >> 16 for the division
@@ -123,6 +138,33 @@ static bool guardedHighWord(BinaryOperator *Div, BasicBlock *BB,
   return false;
 }
 
+/// The range assumptions valid at CxtI give V: bounds from several of them
+/// (v >= -32768, v <= 32767) together, on V or on V + K (InstCombine's form
+/// of a two-sided bound).
+static ConstantRange assumedRange(Value *V, Instruction *CxtI,
+                                  AssumptionCache &AC, DominatorTree &DT) {
+  unsigned W = V->getType()->getIntegerBitWidth();
+  ConstantRange Got = ConstantRange::getFull(W);
+  for (auto &AV : AC.assumptionsFor(V)) {
+    auto *A = dyn_cast_or_null<AssumeInst>(AV.Assume);
+    if (!A || !isValidAssumeForContext(A, CxtI, &DT))
+      continue;
+    CmpPredicate Pred;
+    Value *L;
+    const APInt *C;
+    if (!match(A->getArgOperand(0), m_ICmp(Pred, m_Value(L), m_APInt(C))))
+      continue;
+    const APInt *K = nullptr;
+    if (L != V && !match(L, m_Add(m_Specific(V), m_APInt(K))))
+      continue;
+    ConstantRange R = ConstantRange::makeExactICmpRegion(Pred, *C);
+    if (K)
+      R = R.subtract(*K);
+    Got = Got.intersectWith(R);
+  }
+  return Got;
+}
+
 /// Whether an assumption valid at CxtI bounds Q to 0..65535 (Signed:
 /// -32768..32767).
 static bool quotientFits(Value *Q, bool Signed, Instruction *CxtI,
@@ -144,27 +186,24 @@ static bool quotientFits(Value *Q, bool Signed, Instruction *CxtI,
         Div && Div->getOpcode() == Instruction::UDiv)
       if (guardedHighWord(Div, CxtI->getParent(), DT))
         return true;
-  // Bounds from several assumptions (q >= -32768, q <= 32767) together.
-  ConstantRange Got = ConstantRange::getFull(32);
-  for (auto &AV : AC.assumptionsFor(Q)) {
-    auto *A = dyn_cast_or_null<AssumeInst>(AV.Assume);
-    if (!A || !isValidAssumeForContext(A, CxtI, &DT))
-      continue;
-    CmpPredicate Pred;
-    Value *L;
+  if (Want.contains(assumedRange(Q, CxtI, AC, DT)))
+    return true;
+  // A constant divisor: InstCombine turns the bound on x / c into one on x
+  // (-98307 < x < 98304 for x / 3), so the quotient's is x's divided.
+  if (auto *Div = dyn_cast<BinaryOperator>(Q)) {
     const APInt *C;
-    if (!match(A->getArgOperand(0), m_ICmp(Pred, m_Value(L), m_APInt(C))))
-      continue;
-    // Q itself, or Q + K (InstCombine's form of a two-sided bound).
-    const APInt *K = nullptr;
-    if (L != Q && !match(L, m_Add(m_Specific(Q), m_APInt(K))))
-      continue;
-    ConstantRange R = ConstantRange::makeExactICmpRegion(Pred, *C);
-    if (K)
-      R = R.subtract(*K);
-    Got = Got.intersectWith(R);
-    if (Want.contains(Got))
-      return true;
+    unsigned Opc = Div->getOpcode();
+    if ((Opc == Instruction::SDiv || Opc == Instruction::UDiv) &&
+        (Opc == Instruction::SDiv) == Signed &&
+        match(Div->getOperand(1), m_APInt(C)) && !C->isZero()) {
+      Value *X = Div->getOperand(0);
+      ConstantRange RX = assumedRange(X, CxtI, AC, DT).intersectWith(
+          computeConstantRangeIncludingKnownBits(X, Signed, SQ));
+      ConstantRange RQ = Signed ? RX.sdiv(ConstantRange(*C))
+                                : RX.udiv(ConstantRange(*C));
+      if (Want.contains(RQ))
+        return true;
+    }
   }
   return false;
 }
@@ -172,7 +211,10 @@ static bool quotientFits(Value *Q, bool Signed, Instruction *CxtI,
 /// The division (x / y, x 32 bits) whose 16-bit quotient V times its
 /// divisor is, as c166.h's _modu32 and _mod32 write x % y (x - q * y in 16
 /// bits, which InstCombine may reassociate with what is added to it).
-static BinaryOperator *productOf(Value *V) {
+/// Neg: V is q times the negated constant divisor (x + q * -3, InstCombine's
+/// form of x - q * 3).
+static BinaryOperator *productOf(Value *V, bool &Neg) {
+  Neg = false;
   Value *Q, *Y;
   if (!match(V, m_c_Mul(m_Trunc(m_Value(Q)), m_Value(Y))))
     return nullptr;
@@ -191,13 +233,17 @@ static BinaryOperator *productOf(Value *V) {
   auto *CY = dyn_cast<ConstantInt>(Y);
   if (CD && CY && CD->getValue().trunc(16) == CY->getValue())
     return Div;
+  if (CD && CY && CD->getValue().trunc(16) == -CY->getValue()) {
+    Neg = true;
+    return Div;
+  }
   return nullptr;
 }
 
 namespace {
 /// A value to take from one DIVL/DIVLU of X by Y.
 struct Job {
-  enum Kind { Quotient, Remainder, Product } K;
+  enum Kind { Quotient, Remainder, Product, NegProduct } K;
   Instruction *I;
   Value *X, *Y;
   bool Signed;
@@ -366,6 +412,7 @@ bool C166DivL::runOnFunction(Function &F) {
   // quotient's bound through the division.
   SmallVector<Job, 8> Jobs;
   SmallVector<Checked, 2> Checks;
+  SmallVector<Instruction *, 2> Made;   // divisors truncated
   for (Instruction &Inst : instructions(F)) {
     auto *I = dyn_cast<BinaryOperator>(&Inst);
     if (!I)
@@ -374,13 +421,15 @@ bool C166DivL::runOnFunction(Function &F) {
     // q * y in 16 bits, q = x / y: x - (the remainder), the remainder in
     // MDH after the division.
     if (I->getType()->isIntegerTy(16)) {
-      BinaryOperator *Div = productOf(I);
+      bool Neg;
+      BinaryOperator *Div = productOf(I, Neg);
       if (!Div)
         continue;
       bool Signed = Div->getOpcode() == Instruction::SDiv;
-      Value *Y = divisor16(Div->getOperand(1), Signed, B);
+      Value *Y = divisor16(Div->getOperand(1), Signed, B, Made);
       if (Y && quotientFits(Div, Signed, I, AC, DT))
-        Jobs.push_back({Job::Product, I, Div->getOperand(0), Y, Signed});
+        Jobs.push_back({Neg ? Job::NegProduct : Job::Product, I,
+                        Div->getOperand(0), Y, Signed});
       continue;
     }
     unsigned Opc = I->getOpcode();
@@ -391,7 +440,7 @@ bool C166DivL::runOnFunction(Function &F) {
     bool Signed = Opc == Instruction::SDiv || Opc == Instruction::SRem;
     bool Rem = Opc == Instruction::URem || Opc == Instruction::SRem;
     Value *X = I->getOperand(0), *D = I->getOperand(1);
-    Value *Y = divisor16(D, Signed, B);
+    Value *Y = divisor16(D, Signed, B, Made);
     if (!Y)
       continue;
     // The quotient whose bound counts: I itself, or the division of the
@@ -435,13 +484,15 @@ bool C166DivL::runOnFunction(Function &F) {
     Call->setDoesNotThrow();
     Call->setDoesNotAccessMemory();
     Value *R;
-    if (J.K == Job::Product) {
-      // a - q * y where a is x or x + z: the remainder, or z + it (x
-      // cancels); otherwise x - the remainder in q * y's place.
-      Value *Z;
+    if (J.K == Job::Product || J.K == Job::NegProduct) {
+      // a - q * y (a + q * -y) where a is x or x + z: the remainder, or
+      // z + it (x cancels); otherwise x - the remainder in q * y's place
+      // (the remainder - x in q * -y's).
+      bool Neg = J.K == Job::NegProduct;
+      Value *Z, *A = nullptr;
       Instruction *S = J.I->hasOneUse() ? J.I->user_back() : nullptr;
-      if (S && match(S, m_Sub(m_Value(), m_Specific(J.I)))) {
-        Value *A = S->getOperand(0);
+      if (S && (Neg ? match(S, m_c_Add(m_Value(A), m_Specific(J.I)))
+                    : match(S, m_Sub(m_Value(A), m_Specific(J.I))))) {
         Value *New = nullptr;
         if (match(A, m_Trunc(m_Specific(J.X))))
           New = Call;
@@ -457,7 +508,8 @@ bool C166DivL::runOnFunction(Function &F) {
           continue;
         }
       }
-      R = B.CreateSub(B.CreateTrunc(J.X, B.getInt16Ty()), Call);
+      Value *X16 = B.CreateTrunc(J.X, B.getInt16Ty());
+      R = Neg ? B.CreateSub(Call, X16) : B.CreateSub(X16, Call);
     } else if (J.Signed) {
       R = B.CreateSExt(Call, J.I->getType());
     } else {
@@ -519,6 +571,10 @@ bool C166DivL::runOnFunction(Function &F) {
     Dead.push_back(C.Div);
   }
   RecursivelyDeleteTriviallyDeadInstructionsPermissive(Dead);
+  // Truncated divisors of divisions that stayed.
+  for (Instruction *T : Made)
+    if (T->use_empty())
+      T->eraseFromParent();
   return !Jobs.empty() || !Checks.empty();
 }
 

@@ -481,6 +481,10 @@ bool C166FoldLoads::byteCompares(MachineFunction &MF) {
     default:
       continue;
     }
+    // The predecessor's branch a CMPB (not a JMP or an indirect jump, whose
+    // operands are others).
+    if (PT->getOpcode() != C166::BRCCBrr && PT->getOpcode() != C166::BRCCBri)
+      continue;
     const MachineOperand &A = T->getOperand(0), &Bo = T->getOperand(1);
     const MachineOperand &PA = PT->getOperand(0), &PB = PT->getOperand(1);
     if (!A.isReg() || A.getSubReg() || !PA.isReg() || PA.getSubReg())
@@ -532,6 +536,66 @@ bool C166FoldLoads::byteCompares(MachineFunction &MF) {
   return Changed;
 }
 
+/// A byte read from a named address in one block and zero- or sign-extended
+/// only in the block after it (IR hoisted the load over the branch between,
+/// so instruction selection saw the two apart): MOVBZ Rw, mem in its place,
+/// as when they are together (MOVB RL4, x; ... MOVBZ R4, RL4 -> MOVBZ R4, x).
+static bool extendLoads(MachineFunction &MF, MachineRegisterInfo &MRI,
+                        const TargetInstrInfo &TII) {
+  SmallVector<MachineInstr *, 8> Exts;
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &MI : MBB)
+      if ((MI.getOpcode() == C166::MOVBZ || MI.getOpcode() == C166::MOVBS) &&
+          MI.getOperand(1).isReg() && MI.getOperand(1).getReg().isVirtual() &&
+          !MI.getOperand(1).getSubReg())
+        Exts.push_back(&MI);
+  bool Changed = false;
+  for (MachineInstr *E : Exts) {
+    Register B = E->getOperand(1).getReg();
+    MachineInstr *L = MRI.getVRegDef(B);
+    // Through a copy to another byte register class.
+    MachineInstr *Copy = nullptr;
+    if (L && L->isCopy() && MRI.hasOneNonDBGUse(B) &&
+        L->getOperand(1).getReg().isVirtual() && !L->getOperand(1).getSubReg()) {
+      Copy = L;
+      B = L->getOperand(1).getReg();
+      L = MRI.getVRegDef(B);
+    }
+    if (!L || L->getOpcode() != C166::MOVBra || !MRI.hasOneNonDBGUse(B) ||
+        L->hasOrderedMemoryRef() ||
+        (Copy && !MRI.hasOneNonDBGUse(Copy->getOperand(0).getReg())))
+      continue;
+    MachineBasicBlock *LB = L->getParent(), *EB = E->getParent();
+    if (LB == EB || EB->pred_size() != 1 || *EB->pred_begin() != LB)
+      continue;
+    auto Clobbers = [](const MachineInstr &I) {
+      return I.mayStore() || I.isCall() || I.hasUnmodeledSideEffects();
+    };
+    bool Safe = true;
+    for (auto I = std::next(L->getIterator()); I != LB->end() && Safe; ++I)
+      Safe = !Clobbers(*I);
+    for (auto I = EB->begin(); I != E->getIterator() && Safe; ++I)
+      Safe = !Clobbers(*I);
+    if (!Safe)
+      continue;
+    bool Signed = E->getOpcode() == C166::MOVBS;
+    MachineInstr *N =
+        BuildMI(*EB, E, E->getDebugLoc(),
+                TII.get(Signed ? C166::MOVBSra : C166::MOVBZra),
+                E->getOperand(0).getReg())
+            .add(L->getOperand(1))
+            .cloneMemRefs(*L);
+    if (E->registerDefIsDead(C166::PSW, MRI.getTargetRegisterInfo()))
+      N->addRegisterDead(C166::PSW, MRI.getTargetRegisterInfo());
+    E->eraseFromParent();
+    if (Copy)
+      Copy->eraseFromParent();
+    L->eraseFromParent();
+    Changed = true;
+  }
+  return Changed;
+}
+
 bool C166FoldLoads::runOnMachineFunction(MachineFunction &MF) {
   if (skipFunction(MF.getFunction()))
     return false;
@@ -545,7 +609,8 @@ bool C166FoldLoads::runOnMachineFunction(MachineFunction &MF) {
     for (MachineInstr &MI : MBB)
       HasCalls |= MI.isCall();
 
-  bool Changed = byteCompares(MF);
+  bool Changed = extendLoads(MF, *MRI, *TII);
+  Changed |= byteCompares(MF);
   SmallVector<MachineInstr *, 32> Loads;
   for (MachineBasicBlock &MBB : MF)
     for (MachineInstr &MI : MBB)

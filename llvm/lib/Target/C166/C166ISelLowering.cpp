@@ -21,6 +21,7 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/KnownBits.h"
+#include <cstring>
 
 using namespace llvm;
 
@@ -41,6 +42,17 @@ using Addr = std::pair<SDValue, SDValue>;
 static const MCPhysReg ArgRegs[] = {C166::R12, C166::R13, C166::R14,
                                     C166::R15};
 
+namespace {
+/// The state of CC_C166, with the registers c166_regparam names for the
+/// argument parts, by ValNo (0: none; compiler issue 41). Such a part takes
+/// no place in R12-R15 or on the stack.
+class C166CCState : public CCState {
+public:
+  using CCState::CCState;
+  SmallVector<MCPhysReg, 8> AttrRegs;
+};
+} // namespace
+
 /// Assigns one 16-bit argument part, by the rules of TASKING C166 Classic
 /// (C compiler manual v8.9, section 3.6):
 /// - the first words go in R12, R13, R14, R15;
@@ -58,6 +70,16 @@ static bool CC_C166(unsigned ValNo, MVT ValVT, MVT LocVT,
       LocInfo = CCValAssign::ZExt;
     else
       LocInfo = CCValAssign::AExt;
+  }
+  // c166_regparam: in its register, whose upper byte an assembly caller
+  // promises nothing about.
+  const auto &CS = static_cast<const C166CCState &>(State);
+  if (ValNo < CS.AttrRegs.size() && CS.AttrRegs[ValNo]) {
+    if (LocInfo != CCValAssign::Full)
+      LocInfo = CCValAssign::AExt;
+    State.addLoc(
+        CCValAssign::getReg(ValNo, ValVT, CS.AttrRegs[ValNo], LocVT, LocInfo));
+    return false;
   }
   // A struct passed by value: a copy on the user stack, in words, and
   // everything after it on the stack too.
@@ -370,6 +392,22 @@ static void canonicalize(SDValue &LHS, SDValue &RHS, ISD::CondCode &CC) {
     std::swap(LHS, RHS);
     CC = ISD::getSetCCSwappedOperands(CC);
   }
+  // x + k < x is x + k < k (the add carried, either way): the compare with
+  // the constant leaves x dead after the ADD, and C166AsmPrinter takes the
+  // ADD's carry for it.
+  auto PlusK = [](SDValue Sum, SDValue X) {
+    if (Sum.getOpcode() != ISD::ADD || Sum.getValueType() != MVT::i16 ||
+        Sum.getOperand(0) != X)
+      return false;
+    auto *K = dyn_cast<ConstantSDNode>(Sum.getOperand(1));
+    return K && !K->isZero();
+  };
+  if ((CC == ISD::SETUGT || CC == ISD::SETULE) && PlusK(RHS, LHS)) {
+    std::swap(LHS, RHS);
+    CC = ISD::getSetCCSwappedOperands(CC);
+  }
+  if ((CC == ISD::SETULT || CC == ISD::SETUGE) && PlusK(LHS, RHS))
+    RHS = LHS.getOperand(1);
 }
 
 /// A test of a boolean that is itself a compare made into 1 or 0 (a SETCC
@@ -396,6 +434,13 @@ static void foldBooleanTest(SDValue &LHS, SDValue &RHS, unsigned &Cond) {
       if (V.getOpcode() == ISD::UADDO) {
         LHS = SDValue(V.getNode(), 0);
         RHS = V.getOperand(0);
+        // x + k carried when the sum is below k too: x need not live on
+        // for a compare that ADD x, #k makes unnecessary.
+        for (SDValue K : {V.getOperand(1), V.getOperand(0)})
+          if (auto *C = dyn_cast<ConstantSDNode>(K); C && !C->isZero()) {
+            RHS = K;
+            break;
+          }
       } else {
         LHS = V.getOperand(0);
         RHS = V.getOperand(1);
@@ -779,6 +824,28 @@ SDValue C166TargetLowering::lowerVASTART(SDValue Op, SelectionDAG &DAG) const {
   return DAG.getNode(ISD::TokenFactor, DL, MVT::Other, Lo, Hi);
 }
 
+// c166_regparam / c166_return (compiler issue 41): the register an argument
+// part or result part goes in instead of the one the calling convention
+// gives, R<n> for the first word and R<n+1> for the second; 0 for none.
+static MCPhysReg gprNumber(int N) {
+  static const MCPhysReg R[] = {C166::R0,  C166::R1,  C166::R2,  C166::R3,
+                                C166::R4,  C166::R5,  C166::R6,  C166::R7,
+                                C166::R8,  C166::R9,  C166::R10, C166::R11,
+                                C166::R12, C166::R13, C166::R14, C166::R15};
+  return N >= 0 && N <= 15 ? R[N] : 0;
+}
+static MCPhysReg attrPartRegister(const AttributeList &AL, unsigned ArgIdx,
+                                  unsigned PartOffset) {
+  int N = C166::attrRegister(AL.getParamAttr(ArgIdx, "c166-reg"));
+  return N < 0 ? 0 : gprNumber(N + PartOffset / 2);
+}
+static MCPhysReg returnPartRegister(const Function *F, MCPhysReg CCReg) {
+  int N = F ? C166::returnRegister(*F) : -1;
+  if (N < 0)
+    return CCReg;
+  return gprNumber(N + (CCReg == C166::R5 ? 1 : 0));
+}
+
 SDValue C166TargetLowering::LowerFormalArguments(
     SDValue Chain, CallingConv::ID CallConv, bool IsVarArg,
     const SmallVectorImpl<ISD::InputArg> &Ins, const SDLoc &DL,
@@ -788,7 +855,13 @@ SDValue C166TargetLowering::LowerFormalArguments(
   MachineRegisterInfo &RegInfo = MF.getRegInfo();
 
   SmallVector<CCValAssign, 16> ArgLocs;
-  CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
+  C166CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
+  for (const ISD::InputArg &In : Ins)
+    CCInfo.AttrRegs.push_back(
+        In.isOrigArg() && !In.Flags.isByVal()
+            ? attrPartRegister(MF.getFunction().getAttributes(),
+                               In.getOrigArgIndex(), In.PartOffset)
+            : 0);
   CCInfo.AnalyzeFormalArguments(Ins, CC_C166);
 
   for (const CCValAssign &VA : ArgLocs) {
@@ -864,6 +937,8 @@ SDValue C166TargetLowering::LowerFormalArguments(
   return Chain;
 }
 
+static bool bitOfWord(SDValue V, SDValue &W, unsigned &Bit, bool &Inv);
+
 SDValue C166TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
                                       SmallVectorImpl<SDValue> &InVals) const {
   SelectionDAG &DAG = CLI.DAG;
@@ -899,8 +974,85 @@ SDValue C166TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     return Chain;
   }
 
+  // _putbit (c166.h) calls __c166_putbit(value, &word, n): no call, but
+  // one instruction on the bit (C166DAGToDAGISel::selectPutBit), BMOV from
+  // the bit of a word the value is.
+  if (const Function *Fn = CLI.CB ? CLI.CB->getCalledFunction() : nullptr;
+      Fn && Fn->getName() == "__c166_putbit" && OutVals.size() == 3) {
+    auto *N = dyn_cast<ConstantSDNode>(OutVals[2]);
+    if (!N || N->getZExtValue() > 15) {
+      DAG.getContext()->emitError("_putbit: the bit number must be a constant "
+                                  "0..15");
+      return Chain;
+    }
+    SDValue NB = DAG.getTargetConstant(N->getZExtValue(), DL, MVT::i16);
+    // The word's address from the IR, past casts (an SFR is in address
+    // space 4) and constant offsets.
+    SDValue Ptr = OutVals[1];
+    const DataLayout &TD = DAG.getDataLayout();
+    APInt Off(TD.getIndexTypeSizeInBits(CLI.CB->getArgOperand(1)->getType()),
+              0);
+    const Value *PV = CLI.CB->getArgOperand(1)->stripAndAccumulateConstantOffsets(
+        TD, Off, /*AllowNonInbounds=*/true);
+    while (auto *CE = dyn_cast<ConstantExpr>(PV)) {
+      if (CE->getOpcode() != Instruction::AddrSpaceCast &&
+          CE->getOpcode() != Instruction::BitCast)
+        break;
+      PV = CE->getOperand(0)->stripAndAccumulateConstantOffsets(TD, Off, true);
+    }
+    if (auto *GV = dyn_cast<GlobalValue>(PV))
+      Ptr = DAG.getNode(C166ISD::WRAPPER, DL, MVT::i16,
+                        DAG.getTargetGlobalAddress(GV, DL, MVT::i16,
+                                                   Off.getSExtValue()));
+    else if (auto *CE = dyn_cast<ConstantExpr>(PV);
+             CE && CE->getOpcode() == Instruction::IntToPtr &&
+             isa<ConstantInt>(CE->getOperand(0)))
+      Ptr = DAG.getConstant(
+          (cast<ConstantInt>(CE->getOperand(0))->getZExtValue() +
+           Off.getZExtValue()) & 0xFFFF,
+          DL, MVT::i16);
+    SDValue V = OutVals[0], W;
+    unsigned Bit;
+    bool Inv;
+    if (!isa<ConstantSDNode>(V) && bitOfWord(V, W, Bit, Inv)) {
+      if (W.getValueType() != MVT::i16)
+        W = DAG.getNode(ISD::ANY_EXTEND, DL, MVT::i16, W);
+      return DAG.getNode(Inv ? C166ISD::PUTBITNB : C166ISD::PUTBITB, DL,
+                         MVT::Other, Chain, Ptr, NB, W,
+                         DAG.getTargetConstant(Bit, DL, MVT::i16));
+    }
+    return DAG.getNode(C166ISD::PUTBIT, DL, MVT::Other, Chain, Ptr, NB, V);
+  }
+
+  // c166_regparam / c166_return (issue 41): from the call site, or from the
+  // callee when the call carries none.
+  AttributeList CallAttrs;
+  const Function *Target = nullptr;
+  if (CLI.CB) {
+    CallAttrs = CLI.CB->getAttributes();
+    Target = CLI.CB->getCalledFunction();
+    if (Target)
+      for (unsigned I = 0, E = Target->arg_size(); I != E; ++I)
+        if (!CallAttrs.hasParamAttr(I, "c166-reg") &&
+            Target->hasParamAttribute(I, "c166-reg"))
+          CallAttrs = CallAttrs.addParamAttribute(
+              *DAG.getContext(), I, Target->getAttributes().getParamAttr(I, "c166-reg"));
+  }
+  int RetReg = -1;
+  if (CLI.CB) {
+    RetReg = C166::attrRegister(CLI.CB->getFnAttr("c166-return"));
+    if (RetReg < 0 && Target)
+      RetReg = C166::returnRegister(*Target);
+  }
+  SmallVector<MCPhysReg, 4> Clobbered; // registers the mask must not keep
   SmallVector<CCValAssign, 16> ArgLocs;
-  CCState CCInfo(CLI.CallConv, CLI.IsVarArg, MF, ArgLocs, *DAG.getContext());
+  C166CCState CCInfo(CLI.CallConv, CLI.IsVarArg, MF, ArgLocs,
+                     *DAG.getContext());
+  for (const ISD::OutputArg &Out : Outs)
+    CCInfo.AttrRegs.push_back(
+        CLI.CB && Out.OrigArgIndex < CLI.CB->arg_size() && !Out.Flags.isByVal()
+            ? attrPartRegister(CallAttrs, Out.OrigArgIndex, Out.PartOffset)
+            : 0);
   for (unsigned I = 0, E = Outs.size(); I != E; ++I) {
     MVT VT = Outs[I].VT;
     CCAssignFn *Fn = Outs[I].Flags.isVarArg() ? CC_C166_VarArg : CC_C166;
@@ -954,6 +1106,8 @@ SDValue C166TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
 
     if (VA.isRegLoc()) {
       RegsToPass.push_back({VA.getLocReg(), Arg});
+      if (CCInfo.AttrRegs[I])
+        Clobbered.push_back(VA.getLocReg()); // the callee may use it up
       continue;
     }
     // Outgoing stack arguments are at the bottom of the caller's frame,
@@ -1014,8 +1168,24 @@ SDValue C166TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   for (auto &[Reg, Val] : RegsToPass)
     Ops.push_back(DAG.getRegister(Reg, Val.getValueType()));
   const TargetRegisterInfo *TRI = Subtarget.getRegisterInfo();
-  Ops.push_back(DAG.getRegisterMask(TRI->getCallPreservedMask(MF,
-                                                              CLI.CallConv)));
+  const uint32_t *Mask = TRI->getCallPreservedMask(MF, CLI.CallConv);
+  if (RetReg >= 0) {
+    Clobbered.push_back(gprNumber(RetReg));
+    if (RetReg < 15 && CLI.RetTy->getPrimitiveSizeInBits() > 16)
+      Clobbered.push_back(gprNumber(RetReg + 1));
+  }
+  if (!Clobbered.empty()) {
+    // A saved register an argument goes in or a result comes back in.
+    uint32_t *M = MF.allocateRegMask();
+    std::memcpy(M, Mask,
+                sizeof(uint32_t) *
+                    MachineOperand::getRegMaskSize(TRI->getNumRegs()));
+    for (MCPhysReg R : Clobbered)
+      for (MCRegAliasIterator A(R, TRI, true); A.isValid(); ++A)
+        M[*A / 32] &= ~(1u << (*A % 32));
+    Mask = M;
+  }
+  Ops.push_back(DAG.getRegisterMask(Mask));
   if (Glue.getNode())
     Ops.push_back(Glue);
 
@@ -1051,7 +1221,10 @@ SDValue C166TargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
                       DAG.getVTList(MVT::i16, MVT::Other, MVT::Glue), Chain,
                       Glue);
     } else {
-      V = DAG.getCopyFromReg(Chain, DL, VA.getLocReg(), VA.getLocVT(), Glue);
+      MCPhysReg R = VA.getLocReg();
+      if (RetReg >= 0)
+        R = gprNumber(RetReg + (R == C166::R5 ? 1 : 0));
+      V = DAG.getCopyFromReg(Chain, DL, R, VA.getLocVT(), Glue);
     }
     Chain = V.getValue(1);
     Glue = V.getValue(2);
@@ -1186,9 +1359,10 @@ C166TargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv,
       RetOps.push_back(DAG.getRegister(C166::USR0, MVT::i16));
       continue;
     }
-    Chain = DAG.getCopyToReg(Chain, DL, VA.getLocReg(), Val, Glue);
+    MCPhysReg R = returnPartRegister(&MF.getFunction(), VA.getLocReg());
+    Chain = DAG.getCopyToReg(Chain, DL, R, Val, Glue);
     Glue = Chain.getValue(1);
-    RetOps.push_back(DAG.getRegister(VA.getLocReg(), VA.getLocVT()));
+    RetOps.push_back(DAG.getRegister(R, VA.getLocVT()));
   }
 
   // A function with a return block returns its address in R4, as TASKING
@@ -1257,13 +1431,18 @@ static SDValue namedFarVariable(SDValue Off, SDValue Seg, SelectionDAG &DAG,
 }
 
 /// A far address plus a few bytes, for the second word or byte of an
-/// access. Objects stay inside a 64 KB segment but in the huge model, so
-/// only there the carry goes into the segment.
+/// access. _far and _shuge objects, and unqualified ones outside the huge
+/// model, stay inside a 64 KB segment; a _huge object may cross one (and
+/// any object in the huge model), so there the carry goes into the
+/// segment: a 32-bit value at 0x3FFFE has its high word at 0x40000.
+static bool farCarries(const MemSDNode *N, SelectionDAG &DAG) {
+  return C166::hugeModel(DAG.getTarget()) || N->getAddressSpace() == 2;
+}
 static std::pair<SDValue, SDValue> farPlus(std::pair<SDValue, SDValue> A,
                                            int64_t N, SelectionDAG &DAG,
-                                           const SDLoc &DL) {
+                                           const SDLoc &DL, bool Carry) {
   SDValue C = DAG.getConstant(N, DL, MVT::i16);
-  if (!C166::hugeModel(DAG.getTarget()))
+  if (!Carry)
     return {DAG.getNode(ISD::ADD, DL, MVT::i16, A.first, C), A.second};
   SDValue R =
       DAG.getNode(C166ISD::ADD32, DL, DAG.getVTList(MVT::i16, MVT::i16),
@@ -1295,7 +1474,8 @@ SDValue C166TargetLowering::lowerFarLoad(LoadSDNode *LD, SelectionDAG &DAG,
         C166ISD::FARLD, DL, DAG.getVTList(MVT::i16, MVT::Other),
         {LD->getChain(), A.first, A.second, M}, AccVT, MMO);
   };
-  auto Plus = [&](Addr A, int64_t N) { return farPlus(A, N, DAG, DL); };
+  const bool Carry = farCarries(LD, DAG);
+  auto Plus = [&](Addr A, int64_t N) { return farPlus(A, N, DAG, DL, Carry); };
   // A word, as two bytes where it may be at an odd address (LLVM splits
   // such near accesses itself, but far ones are made here, before that).
   bool Unaligned = LD->getAlign() < Align(2);
@@ -1362,7 +1542,8 @@ SDValue C166TargetLowering::lowerFarStore(StoreSDNode *ST,
         C166ISD::FARST, DL, DAG.getVTList(MVT::Other),
         {ST->getChain(), V, A.first, A.second, M}, AccVT, MMO);
   };
-  auto Plus = [&](Addr A, int64_t N) { return farPlus(A, N, DAG, DL); };
+  const bool Carry = farCarries(ST, DAG);
+  auto Plus = [&](Addr A, int64_t N) { return farPlus(A, N, DAG, DL, Carry); };
   Addr Base{Off, Seg};
   // A word, as two bytes where it may be at an odd address.
   bool Unaligned = ST->getAlign() < Align(2);
@@ -1688,6 +1869,34 @@ SDValue C166TargetLowering::PerformDAGCombine(SDNode *N,
     }
     return SDValue();
   }
+  // A word compare (unsigned or equality) of x & 0FFH, which only it uses
+  // now (the select of it as a byte stored no longer needs the AND: see
+  // SimplifyDemandedBitsForTargetNode), with a byte constant: a CMPB of x's
+  // low byte, the same compare of zero-extended bytes.
+  if (Opc == C166ISD::BRCC || Opc == C166ISD::SELECT_CC) {
+    unsigned First = Opc == C166ISD::BRCC ? 1 : 2;
+    unsigned Cond = N->getConstantOperandVal(First + 2);
+    SDValue L = N->getOperand(First), R = N->getOperand(First + 1);
+    // (Not a byte read: MOVBZ Rw, x sets the flags a test needs, and
+    // memory compares have their own forms.)
+    auto ZextByte = [](SDValue V) {
+      return V.getOpcode() == ISD::AND && isa<ConstantSDNode>(V.getOperand(1)) &&
+             V.getConstantOperandVal(1) == 0xFF && V.hasOneUse() &&
+             !isa<LoadSDNode>(V.getOperand(0));
+    };
+    auto *K = dyn_cast<ConstantSDNode>(R);
+    // A test for 0 takes the flags of what made the value.
+    if (K && K->isZero() && (Cond == C166CC::EQ || Cond == C166CC::NE))
+      K = nullptr;
+    if ((Cond == C166CC::EQ || Cond == C166CC::NE || Cond == C166CC::ULT ||
+         Cond == C166CC::UGE || Cond == C166CC::UGT || Cond == C166CC::ULE) &&
+        ZextByte(L) && ((K && K->getZExtValue() < 256) || ZextByte(R))) {
+      SmallVector<SDValue, 5> Ops(N->ops());
+      unsigned NewOpc =
+          Opc == C166ISD::BRCC ? C166ISD::BRCCB : C166ISD::SELECT_CCB;
+      return DAG.getNode(NewOpc, SDLoc(N), N->getVTList(), Ops);
+    }
+  }
   // A compare of bytes (CMPB) uses the low bytes of its operands alone:
   // their extensions can go.
   if (Opc == C166ISD::BRCCB || Opc == C166ISD::SELECT_CCB) {
@@ -1730,6 +1939,9 @@ SDValue C166TargetLowering::PerformDAGCombine(SDNode *N,
           if (U.getResNo() != 0)
             return false;
           unsigned UO = U.getUser()->getOpcode();
+          // (Or stored as a byte: the store needs no extension either.)
+          if (auto *St = dyn_cast<StoreSDNode>(U.getUser()))
+            return U.getOperandNo() == 1 && St->getMemoryVT() == MVT::i8;
           return (UO == C166ISD::BRCCB && U.getOperandNo() >= 1 &&
                   U.getOperandNo() <= 2) ||
                  (UO == C166ISD::SELECT_CCB && U.getOperandNo() >= 2 &&
@@ -1775,6 +1987,46 @@ SDValue C166TargetLowering::PerformDAGCombine(SDNode *N,
   }
   if (!PofV)
     return SDValue();
+  // The page from a linear address L:H itself (P = L:H >> 14, the page
+  // offset L & 3FFFH): the address is L:H again, EXTS H, [L] without the
+  // page made (EXTS takes bits 16-23 of the address from H's low byte).
+  // _mkfp((unsigned)lin & 0x3FFF, (unsigned)(lin >> 14)) in a loop over
+  // lin: ADD lo, #1 / ADDC hi, #0 / EXTS hi, #1 / MOVB RL1, [lo].
+  {
+    SDValue L, H;
+    if (Pag.getOpcode() == ISD::OR) {
+      for (unsigned I = 0; I != 2 && !L; ++I) {
+        SDValue A = Pag.getOperand(I), B = Pag.getOperand(1 - I);
+        if (A.getOpcode() == ISD::SRL && B.getOpcode() == ISD::SHL &&
+            isa<ConstantSDNode>(A.getOperand(1)) &&
+            isa<ConstantSDNode>(B.getOperand(1)) &&
+            A.getConstantOperandVal(1) == 14 && B.getConstantOperandVal(1) == 2) {
+          L = A.getOperand(0);
+          H = B.getOperand(0);
+        }
+      }
+    } else if ((Pag.getOpcode() == ISD::FSHR &&
+                isa<ConstantSDNode>(Pag.getOperand(2)) &&
+                Pag.getConstantOperandVal(2) == 14) ||
+               (Pag.getOpcode() == ISD::FSHL &&
+                isa<ConstantSDNode>(Pag.getOperand(2)) &&
+                Pag.getConstantOperandVal(2) == 2)) {
+      H = Pag.getOperand(0);
+      L = Pag.getOperand(1);
+    }
+    if (L && L == PofV) {
+      auto *M = cast<MemSDNode>(N);
+      SmallVector<SDValue, 5> Ops(N->ops());
+      Ops[First] = L;
+      Ops[First + 1] = H;
+      SDValue New = DAG.getMemIntrinsicNode(Opc, SDLoc(N), N->getVTList(), Ops,
+                                            M->getMemoryVT(),
+                                            M->getMemOperand());
+      if (Opc == C166ISD::FARST)
+        return New;
+      return DCI.CombineTo(N, New, New.getValue(1));
+    }
+  }
   // Only where nothing else needs the segment offset: it would be made
   // anyway, and P and O kept as well.
   if (!all_of(Off->users(), [](SDNode *U) {
@@ -1828,9 +2080,51 @@ void C166TargetLowering::computeKnownBitsForTargetNode(
         (Op.getConstantOperandVal(Op.getNumOperands() - 1) & 6) == 2)
       Known.Zero.setBitsFrom(8);
     break;
+  // What both values selected have in common.
+  case C166ISD::SELECT_CC:
+  case C166ISD::SELECT_CCB:
+    Known = DAG.computeKnownBits(Op.getOperand(0), Depth + 1)
+                .intersectWith(DAG.computeKnownBits(Op.getOperand(1), Depth + 1));
+    break;
   default:
     break;
   }
+}
+
+/// A select whose result only some bits of are used (a byte stored: *p =
+/// min(*p + c, 80H)) needs only those of the values it selects: an x & 0FFH
+/// there goes, and a compare of it with a byte can be a CMPB.
+bool C166TargetLowering::SimplifyDemandedBitsForTargetNode(
+    SDValue Op, const APInt &DemandedBits, const APInt &DemandedElts,
+    KnownBits &Known, TargetLoweringOpt &TLO, unsigned Depth) const {
+  if (Op.getOpcode() == C166ISD::SELECT_CC ||
+      Op.getOpcode() == C166ISD::SELECT_CCB) {
+    // x & m selected where only bits of m are used: x itself (the AND may
+    // have other users, so not by simplifying it).
+    SmallVector<SDValue, 5> Ops(Op->ops());
+    bool Stripped = false;
+    for (unsigned I = 0; I != 2; ++I) {
+      SDValue V = Ops[I];
+      if (V.getOpcode() == ISD::AND && isa<ConstantSDNode>(V.getOperand(1)) &&
+          (DemandedBits & ~V.getConstantOperandAPInt(1)).isZero()) {
+        Ops[I] = V.getOperand(0);
+        Stripped = true;
+      }
+    }
+    if (Stripped)
+      return TLO.CombineTo(Op, TLO.DAG.getNode(Op.getOpcode(), SDLoc(Op),
+                                               Op.getValueType(), Ops));
+    KnownBits K0, K1;
+    if (SimplifyDemandedBits(Op.getOperand(0), DemandedBits, DemandedElts, K0,
+                             TLO, Depth + 1) ||
+        SimplifyDemandedBits(Op.getOperand(1), DemandedBits, DemandedElts, K1,
+                             TLO, Depth + 1))
+      return true;
+    Known = K0.intersectWith(K1);
+    return false;
+  }
+  return TargetLowering::SimplifyDemandedBitsForTargetNode(
+      Op, DemandedBits, DemandedElts, Known, TLO, Depth);
 }
 
 void C166TargetLowering::ReplaceNodeResults(SDNode *N,
@@ -2020,6 +2314,40 @@ C166TargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
   MBB->addSuccessor(FalseMBB);
   MBB->addSuccessor(SinkMBB);
   FalseMBB->addSuccessor(SinkMBB);
+
+  // A lone select of a value and a constant: the constant in FalseMBB
+  // (the condition reversed if it is the true one), where its MOV goes as
+  // well, so that the value can be made in the result register and the
+  // constant only overwrites it there:
+  //   MOV R4, MDL / JMP cc_NV, sink / MOV R4, #0FFFFH
+  // rather than MOV R5, MDL / MOV R4, #0FFFFH / JMP cc_V / MOV R4, R5.
+  MachineRegisterInfo &MRI = MF->getRegInfo();
+  auto SingleConst = [&](Register R) -> MachineInstr * {
+    if (!R.isVirtual() || !MRI.hasOneNonDBGUse(R))
+      return nullptr;
+    MachineInstr *D = MRI.getVRegDef(R);
+    return D && D->getOpcode() == C166::MOVri && D->getParent() == MBB ? D
+                                                                      : nullptr;
+  };
+  MachineInstr *MoveConst = nullptr;
+  if (Group.size() == 1) {
+    MachineInstr *KT = SingleConst(MI.getOperand(1).getReg());
+    MachineInstr *KF = SingleConst(MI.getOperand(2).getReg());
+    bool CanReverse = HasCC || Opc == C166::SELECTjb || Opc == C166::SELECTjnb;
+    if (KT && !KF && CanReverse) {
+      if (HasCC)
+        MI.getOperand(NOps - 1).setImm(
+            C166CC::reverse(MI.getOperand(NOps - 1).getImm()));
+      else
+        BrOpc = BrOpc == C166::JBr ? C166::JNBr : C166::JBr;
+      Swapped.insert(&MI);
+      MoveConst = KT;
+    } else if (KF && !KT) {
+      MoveConst = KF;
+    }
+  }
+  if (MoveConst)
+    FalseMBB->splice(FalseMBB->end(), MBB, MoveConst->getIterator());
 
   MachineInstrBuilder Br = BuildMI(MBB, DL, TII.get(BrOpc));
   for (unsigned I = 3; I != NOps; ++I)

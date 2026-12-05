@@ -151,6 +151,10 @@ bool C166EdgeMoves::runOnMachineFunction(MachineFunction &MF) {
           // Moves and loads set Z and N from the value too.
           case C166::MOVrm: case C166::MOVra: case C166::MOVBZ:
           case C166::MOVBS: case C166::MOVBZra: case C166::MOVBSra:
+          case C166::FLDhw: case C166::FLDhbz: case C166::FLDhbs:
+          case C166::FLDfw: case C166::FLDfbz: case C166::FLDfbs:
+          case C166::FLDAhw: case C166::FLDAhbz: case C166::FLDAhbs:
+          case C166::FLDAfw: case C166::FLDAfbz: case C166::FLDAfbs:
             From = I;
             break;
           default:

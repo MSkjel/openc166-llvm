@@ -7,6 +7,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "C166TargetMachine.h"
+#include "C166AliasAnalysis.h"
+#include "llvm/Passes/PassBuilder.h"
 #include "C166.h"
 #include "C166MachineFunctionInfo.h"
 #include "TargetInfo/C166TargetInfo.h"
@@ -376,6 +378,10 @@ public:
   // address of a local (address space 4) far as soon as it is taken. Where
   // the pointer is only used to access the local, use the near one.
   void addIRPasses() override {
+    // Near words at constant addresses told apart for the codegen passes
+    // too (C166AA).
+    addPass(createC166AAWrapperPass());
+    addPass(createC166ExternalAAWrapperPass());
     if (C166::farDataModel(TM->createDataLayout())) {
       addPass(new C166NearVAList());
       addPass(createInferAddressSpacesPass(0));
@@ -389,9 +395,14 @@ public:
       // A _Bool result decided by branches: their constants on each path,
       // before the conditions are cloned next to their branches.
       addPass(createC166BoolReturns());
+      // _putbit of a 0/1 value the paths decide: BSET and BCLR on them.
+      addPass(createC166PutBitPaths());
       // Volatile bit updates merged across paths back onto each path
       // (BSET/BCLR, no read-modify-write).
       addPass(createC166VolatileBits());
+      // A store through a select of near addresses: a direct store on each
+      // path (compiler issue 39).
+      addPass(createC166DirectStores());
       addPass(createC166DivL());
       // 32-bit compares as compares of words before the selects on them
       // become branches.
@@ -441,9 +452,12 @@ public:
   void addPreEmitPass() override {
     if (getOptLevel() != CodeGenOptLevel::None) {
       addPass(createC166MDOperands());
+      addPass(createC166DeadExtends());
       addPass(createC166EdgeMoves());
     }
     addPass(&BranchRelaxationPassID);
+    if (getOptLevel() != CodeGenOptLevel::None)
+      addPass(createC166ReturnJumps());
   }
 };
 
@@ -452,6 +466,22 @@ public:
 TargetTransformInfo
 C166TargetMachine::getTargetTransformInfo(const Function &F) const {
   return TargetTransformInfo(std::make_unique<C166TTIImpl>(this, F));
+}
+
+void C166TargetMachine::registerPassBuilderCallbacks(PassBuilder &PB) {
+  PB.registerAnalysisRegistrationCallback([](FunctionAnalysisManager &FAM) {
+    FAM.registerPass([] { return C166AA(); });
+  });
+  PB.registerParseAACallback([](StringRef Name, AAManager &AAM) {
+    if (Name != "c166-aa")
+      return false;
+    AAM.registerFunctionAnalysis<C166AA>();
+    return true;
+  });
+}
+
+void C166TargetMachine::registerDefaultAliasAnalyses(AAManager &AAM) {
+  AAM.registerFunctionAnalysis<C166AA>();
 }
 
 TargetPassConfig *C166TargetMachine::createPassConfig(PassManagerBase &PM) {

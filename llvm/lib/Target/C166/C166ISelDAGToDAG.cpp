@@ -33,6 +33,7 @@ public:
   bool SelectAddr(SDValue Addr, SDValue &Base, SDValue &Offset);
   bool SelectFarAddr(SDValue Addr, SDValue &Base, SDValue &Offset);
   bool tryRMW(StoreSDNode *St);
+  void selectPutBit(SDNode *N);
 
 #include "C166GenDAGISel.inc"
 };
@@ -64,6 +65,11 @@ void C166DAGToDAGISel::Select(SDNode *N) {
   if (auto *St = dyn_cast<StoreSDNode>(N))
     if (tryRMW(St))
       return;
+  if (N->getOpcode() == C166ISD::PUTBIT || N->getOpcode() == C166ISD::PUTBITB ||
+      N->getOpcode() == C166ISD::PUTBITNB) {
+    selectPutBit(N);
+    return;
+  }
   if (auto *LD = dyn_cast<LoadSDNode>(N))
     if (LD->getAddressingMode() == ISD::POST_INC) {
       unsigned Opc;
@@ -118,6 +124,94 @@ static bool directAddress(SDValue Ptr, SelectionDAG &DAG, SDValue &Op,
     return true;
   }
   return false;
+}
+
+/// A 0/1 value that one flag after CMP a, b is: the carry of an unsigned
+/// compare (0 + C, ADDCMP), or Z of an equality (a select of 1 and 0). K:
+/// bit 0 the complement, bit 1 Z rather than C.
+static bool flagOfCompare(SDValue V, SDValue *A = nullptr, SDValue *B = nullptr,
+                          unsigned *K = nullptr) {
+  unsigned F;
+  SDValue L, R;
+  if (V.getOpcode() == C166ISD::ADDCMP && isNullConstant(V.getOperand(0))) {
+    L = V.getOperand(1);
+    R = V.getOperand(2);
+    F = V.getConstantOperandVal(3) & 1;
+  } else if (V.getOpcode() == C166ISD::SELECT_CC &&
+             V.getOperand(2).getValueType() == MVT::i16 &&
+             isa<ConstantSDNode>(V.getOperand(0)) &&
+             isa<ConstantSDNode>(V.getOperand(1)) &&
+             V.getConstantOperandVal(0) + V.getConstantOperandVal(1) == 1) {
+    unsigned CC = V.getConstantOperandVal(4);
+    if (CC != C166CC::EQ && CC != C166CC::NE)
+      return false;
+    L = V.getOperand(2);
+    R = V.getOperand(3);
+    // Z is a == b: BMOV for (eq, 1, 0) and (ne, 0, 1).
+    bool One = V.getConstantOperandVal(0) == 1;
+    F = 2 | ((CC == C166CC::EQ) != One ? 1 : 0);
+  } else {
+    return false;
+  }
+  if (isa<ConstantSDNode>(L))
+    return false;   // CMP takes a register first
+  if (A) {
+    *A = L;
+    *B = R;
+    *K = F;
+  }
+  return true;
+}
+
+/// _putbit(value, word, n): BSET/BCLR word.n for a constant, BMOV word.n
+/// from the bit of a word or register the value is (BMOVN for its
+/// complement), from C after a CMP for an unsigned compare, or from bit 0
+/// of the value in a register.
+void C166DAGToDAGISel::selectPutBit(SDNode *N) {
+  SDLoc DL(N);
+  SDValue Chain = N->getOperand(0);
+  SDValue AddrOp, WordOp;
+  bool BitAddressable = false, HighByte = false;
+  if (!directAddress(N->getOperand(1), *CurDAG, AddrOp, BitAddressable, WordOp,
+                     HighByte) ||
+      !BitAddressable) {
+    CurDAG->getContext()->emitError(
+        "_putbit: the operand is not a bit-addressable word");
+    ReplaceUses(SDValue(N, 0), Chain);
+    CurDAG->RemoveDeadNode(N);
+    return;
+  }
+  unsigned Bit = N->getConstantOperandVal(2) + (HighByte ? 8 : 0);
+  SDValue BitOp = CurDAG->getTargetConstant(Bit, DL, MVT::i16);
+  unsigned Opc;
+  SmallVector<SDValue, 6> Ops{WordOp, BitOp};
+  if (N->getOpcode() != C166ISD::PUTBIT) {
+    Opc = N->getOpcode() == C166ISD::PUTBITB ? C166::PUTBITb : C166::PUTBITNb;
+    Ops.push_back(N->getOperand(3));
+    Ops.push_back(N->getOperand(4));
+  } else if (auto *K = dyn_cast<ConstantSDNode>(N->getOperand(3))) {
+    Opc = K->getZExtValue() & 1 ? C166::BSETa : C166::BCLRa;
+  } else if (SDValue V = N->getOperand(3); flagOfCompare(V)) {
+    // CMP a, b, then C or Z (K & 2) or its complement (K & 1).
+    SDValue A, B;
+    unsigned K;
+    flagOfCompare(V, &A, &B, &K);
+    Ops.push_back(A);
+    if (auto *BK = dyn_cast<ConstantSDNode>(B)) {
+      Opc = C166::PUTBITCMPri;
+      Ops.push_back(
+          CurDAG->getTargetConstant(BK->getZExtValue() & 0xFFFF, DL, MVT::i16));
+    } else {
+      Opc = C166::PUTBITCMPrr;
+      Ops.push_back(B);
+    }
+    Ops.push_back(CurDAG->getTargetConstant(K, DL, MVT::i16));
+  } else {
+    Opc = C166::PUTBITr;
+    Ops.push_back(V);
+  }
+  Ops.push_back(Chain);
+  ReplaceNode(N, CurDAG->getMachineNode(Opc, DL, MVT::Other, Ops));
 }
 
 /// store (op (load A), x), A  ->  OP A, x  (ADD, SUB, AND, OR, XOR, words and
@@ -183,6 +277,19 @@ bool C166DAGToDAGISel::tryRMW(StoreSDNode *St) {
         }
       }
     }
+    // x + 1, x - 1 (x - 0FFFFH): SUB x, ONES and ADD x, ONES, with no
+    // register for the 1 (SUBB/ADDB on a byte, ONES' low byte 0FFH).
+    if (!NewOpc && (Opc == ISD::ADD || Opc == ISD::SUB))
+      if (auto *C = dyn_cast<ConstantSDNode>(Other)) {
+        uint16_t Width = Byte ? 0xFF : 0xFFFF;
+        uint16_t V = C->getZExtValue() & Width;
+        if (Opc == ISD::SUB)
+          V = (0 - V) & Width;
+        if (V == 1)
+          NewOpc = Byte ? C166::SUBBaO : C166::SUBaO;
+        else if (V == Width)
+          NewOpc = Byte ? C166::ADDBaO : C166::ADDaO;
+      }
     if (!NewOpc) {
       static const unsigned Word[] = {C166::ADDmr, C166::SUBmr, C166::ANDmr,
                                       C166::ORmr, C166::XORmr};

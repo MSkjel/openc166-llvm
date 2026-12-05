@@ -9,13 +9,11 @@
 ; CHECK:      CMP R13, R5
 ; CHECK-NEXT: JMP cc_ULT,
 ; CHECK-NOT:  CMP
-; CHECK:      JMP cc_NE, [[OTHER:\?LBB[0-9_]+]]
+; CHECK:      JMP cc_NE, [[RET:\?LBB[0-9_]+]]
 ; CHECK-NOT:  CMP
 ; CHECK:      MOV R4, #0
+; CHECK:      [[RET]]:
 ; CHECK-NEXT: RET
-; CHECK:      [[OTHER]]:
-; CHECK-NEXT: MOV R4, R12
-; CHECK:      RET
 
 ; Two selects on the same condition: one branch for both, which the
 ; loop's compare serves.

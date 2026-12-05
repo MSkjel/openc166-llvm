@@ -384,6 +384,8 @@ unsigned C166InstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
     return 2 + 4;
   case C166::SETUSR0CMPrr:
   case C166::SETUSR0CMPri:
+  case C166::PUTBITCMPrr:
+  case C166::PUTBITCMPri:
     return 4 + 4;
   case C166::UADDSATri:
   case C166::USUBSATri:
@@ -466,10 +468,13 @@ MachineInstr *C166InstrInfo::optimizeLoadInstr(MachineInstr &MI,
                                                MachineInstr *&DefMI,
                                                MachineInstr *&CopyMI) const {
   unsigned Opc = MI.getOpcode();
+  bool PutBit = Opc == C166::PUTBITb || Opc == C166::PUTBITNb;
   if (Opc != C166::JBr && Opc != C166::JNBr && Opc != C166::SETUSR0b &&
-      Opc != C166::SETUSR0Nb)
+      Opc != C166::SETUSR0Nb && !PutBit)
     return nullptr;
-  const MachineOperand &RegOp = MI.getOperand(0);
+  // _putbit's BMOV d.n, Rw.m has the word and its bit after the target.
+  unsigned RegIdx = PutBit ? 2 : 0;
+  const MachineOperand &RegOp = MI.getOperand(RegIdx);
   if (!RegOp.isReg() || RegOp.getReg() != FoldAsLoadDefReg || RegOp.getSubReg())
     return nullptr;
   DefMI = MRI->getVRegDef(FoldAsLoadDefReg);
@@ -480,7 +485,7 @@ MachineInstr *C166InstrInfo::optimizeLoadInstr(MachineInstr &MI,
   bool Byte = LdOpc == C166::MOVBZra || LdOpc == C166::MOVBra;
   if (!Byte && LdOpc != C166::MOVra)
     return nullptr;
-  unsigned Bit = MI.getOperand(1).getImm();
+  unsigned Bit = MI.getOperand(RegIdx + 1).getImm();
   if (Byte && Bit >= 8)
     return nullptr;
 
@@ -527,15 +532,21 @@ MachineInstr *C166InstrInfo::optimizeLoadInstr(MachineInstr &MI,
   unsigned NewOpc = Opc == C166::JBr       ? C166::JBa
                     : Opc == C166::JNBr     ? C166::JNBa
                     : Opc == C166::SETUSR0b ? C166::SETUSR0a
-                                            : C166::SETUSR0Na;
+                    : Opc == C166::SETUSR0Nb ? C166::SETUSR0Na
+                    : Opc == C166::PUTBITb  ? C166::PUTBITa
+                                            : C166::PUTBITNa;
   MachineInstrBuilder B =
-      BuildMI(*MI.getParent(), MI, MI.getDebugLoc(), get(NewOpc))
-          .add(Addr)
-          .addImm(Bit);
+      BuildMI(*MI.getParent(), MI, MI.getDebugLoc(), get(NewOpc));
+  if (PutBit)
+    B.add(MI.getOperand(0)).add(MI.getOperand(1));
+  B.add(Addr).addImm(Bit);
   if (MI.isBranch())
     B.add(MI.getOperand(2));
   MachineInstr *New = B;
-  New->setMemRefs(*MI.getMF(), DefMI->memoperands());
+  // (_putbit's BMOV also writes its target: no memory operands, so it is
+  // taken to touch any memory.)
+  if (!PutBit)
+    New->setMemRefs(*MI.getMF(), DefMI->memoperands());
   FoldAsLoadDefReg = 0;
   return New;
 }

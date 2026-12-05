@@ -1817,6 +1817,22 @@ static void handleAliasAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   D->addAttr(::new (S.Context) AliasAttr(S.Context, AL, Str));
 }
 
+// C166: c166_regparam("Rn") and c166_return("Rn") (compiler issue 41).
+template <typename AttrT>
+static void handleC166RegisterAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
+  StringRef Name;
+  SourceLocation Loc;
+  if (!S.checkStringLiteralArgumentAttr(AL, 0, Name, &Loc))
+    return;
+  unsigned N;
+  if (!(Name.size() >= 2 && (Name[0] == 'R' || Name[0] == 'r') &&
+        !Name.drop_front().getAsInteger(10, N) && N <= 15)) {
+    S.Diag(Loc, diag::warn_attribute_type_not_supported) << AL << Name;
+    return;
+  }
+  D->addAttr(::new (S.Context) AttrT(S.Context, AL, Name));
+}
+
 static void handleTLSModelAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
   StringRef Model;
   SourceLocation LiteralLoc;
@@ -8034,6 +8050,12 @@ ProcessDeclAttribute(Sema &S, Scope *scope, Decl *D, const ParsedAttr &AL,
     break;
   case ParsedAttr::AT_NoSpecializations:
     handleNoSpecializations(S, D, AL);
+    break;
+  case ParsedAttr::AT_C166RegParam:
+    handleC166RegisterAttr<C166RegParamAttr>(S, D, AL);
+    break;
+  case ParsedAttr::AT_C166Return:
+    handleC166RegisterAttr<C166ReturnAttr>(S, D, AL);
     break;
   case ParsedAttr::AT_Section:
     handleSectionAttr(S, D, AL);

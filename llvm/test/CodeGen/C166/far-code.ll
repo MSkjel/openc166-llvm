@@ -41,11 +41,13 @@ define i16 @caller(i16 %x) addrspace(3) {
   ret i16 %r
 }
 
-; Through a pointer: __c166_icall with the pointer in R4:R5.
+; Through a pointer: __c166_icall with the pointer in R4:R5 (as the last
+; thing the function does, a jump to it).
 ; CHECK-LABEL: _indirect:
 ; CHECK:       MOV R5, R13
 ; CHECK:       MOV R4, R12
-; CHECK:       CALLS SEG ___c166_icall, SOF ___c166_icall
+; CHECK:       JMPS SEG ___c166_icall, SOF ___c166_icall
+; CHECK-NOT:   RETS
 define i16 @indirect(ptr addrspace(3) %f, i16 %x) addrspace(3) {
   %r = call addrspace(3) i16 %f(i16 %x)
   ret i16 %r

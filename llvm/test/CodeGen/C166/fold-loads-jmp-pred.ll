@@ -8,7 +8,7 @@
 ; CHECK-LABEL: _run:
 ; CHECK:      MOV R4, NOF _flag
 ; CHECK-NEXT: JMP cc_EQ,
-; CHECK:      CALLS SEG _c, SOF _c
+; CHECK:      JMPS SEG _c, SOF _c
 @flag = external global i16, align 2
 
 declare void @a() addrspace(3)

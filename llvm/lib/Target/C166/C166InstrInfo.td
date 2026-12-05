@@ -43,6 +43,15 @@ def C166setusr0b : SDNode<"C166ISD::SETUSR0B", SDTypeProfile<0, 2, [SDTCisVT<0, 
                           [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
 def C166setusr0nb : SDNode<"C166ISD::SETUSR0NB", SDTypeProfile<0, 2, [SDTCisVT<0, i16>, SDTCisVT<1, i16>]>,
                            [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
+// _putbit(value, word, n) (c166.h: a call of __c166_putbit): (address, n,
+// value); and with value bit m of a word (address, n, word, m), or that
+// bit's complement. Selected in C++ (C166DAGToDAG::selectPutBit).
+def C166putbit   : SDNode<"C166ISD::PUTBIT", SDTypeProfile<0, 3, [SDTCisVT<0, i16>, SDTCisVT<1, i16>, SDTCisVT<2, i16>]>,
+                          [SDNPHasChain]>;
+def C166putbitb  : SDNode<"C166ISD::PUTBITB", SDTypeProfile<0, 4, [SDTCisVT<0, i16>, SDTCisVT<1, i16>, SDTCisVT<2, i16>, SDTCisVT<3, i16>]>,
+                          [SDNPHasChain]>;
+def C166putbitnb : SDNode<"C166ISD::PUTBITNB", SDTypeProfile<0, 4, [SDTCisVT<0, i16>, SDTCisVT<1, i16>, SDTCisVT<2, i16>, SDTCisVT<3, i16>]>,
+                          [SDNPHasChain]>;
 def C166ret      : SDNode<"C166ISD::RET", SDTNone,
                           [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
 def C166Wrapper  : SDNode<"C166ISD::WRAPPER", SDT_C166Wrapper>;
@@ -417,6 +426,33 @@ defm : ALUMem<and, ANDra, 1>;
 defm : ALUMem<or,  ORra,  1>;
 defm : ALUMem<xor, XORra, 1>;
 
+// x op (any-extended byte from a global or a fixed address) as the byte
+// instruction, ADDB Rb, mem: the loaded byte's high byte is unspecified,
+// so a result whose high byte is x's is one the word operation can give.
+let Constraints = "$src = $rd", Defs = [PSW], mayLoad = 1 in
+foreach op = ["ADD", "SUB", "AND", "OR", "XOR"] in
+def op#"Bra" : C166Inst<4, (outs GPRLlo:$rd), (ins GPRLlo:$src, absaddr:$addr),
+                        op#"B\t$rd, $addr", []>;
+multiclass ALUByteMem<SDNode node, Instruction inst, bit commutable> {
+  let AddedComplexity = 13 in {
+    def : Pat<(node GPR:$a, (i16 (extloadi8 (C166Wrapper tglobaladdr:$g)))),
+              (inst GPR:$a, tglobaladdr:$g)>;
+    def : Pat<(node GPR:$a, (i16 (extloadi8 (i16 imm:$m)))),
+              (inst GPR:$a, imm:$m)>;
+    if commutable then {
+      def : Pat<(node (i16 (extloadi8 (C166Wrapper tglobaladdr:$g))), GPR:$a),
+                (inst GPR:$a, tglobaladdr:$g)>;
+      def : Pat<(node (i16 (extloadi8 (i16 imm:$m))), GPR:$a),
+                (inst GPR:$a, imm:$m)>;
+    }
+  }
+}
+defm : ALUByteMem<add, ADDBra, 1>;
+defm : ALUByteMem<sub, SUBBra, 0>;
+defm : ALUByteMem<and, ANDBra, 1>;
+defm : ALUByteMem<or,  ORBra,  1>;
+defm : ALUByteMem<xor, XORBra, 1>;
+
 let Constraints = "$src = $rd", Defs = [PSW] in {
 def NEG : C166Inst<2, (outs GPR:$rd), (ins GPR:$src), "NEG\t$rd",
                    [(set GPR:$rd, (ineg GPR:$src))]>;
@@ -619,6 +655,13 @@ foreach op = ["ADD", "SUB", "AND", "OR", "XOR"] in {
   def op#"Bmr" : C166Inst<4, (outs), (ins absaddr:$addr, GPRLlo:$rs),
                           op#"B\t$addr, $rs", []>;
 }
+// mem + 1 and mem - 1 in place, from the constant register ONES (0FFFFH;
+// its low byte 0FFH): SUB mem, ONES adds 1, ADD mem, ONES takes 1 away.
+// Made by C166DeadExtends' increment peephole.
+def SUBaO  : C166Inst<4, (outs), (ins absaddr:$addr), "SUB\t$addr, ONES", []>;
+def ADDaO  : C166Inst<4, (outs), (ins absaddr:$addr), "ADD\t$addr, ONES", []>;
+def SUBBaO : C166Inst<4, (outs), (ins absaddr:$addr), "SUBB\t$addr, ONES", []>;
+def ADDBaO : C166Inst<4, (outs), (ins absaddr:$addr), "ADDB\t$addr, ONES", []>;
 def BSETa  : C166Inst<2, (outs), (ins absaddr:$addr, imm16:$n),
                       "BSET\t$addr.$n", []>;
 def BCLRa  : C166Inst<2, (outs), (ins absaddr:$addr, imm16:$n),
@@ -1105,6 +1148,11 @@ def CALLI : C166Inst<2, (outs), (ins GPR:$rs, variable_ops),
 let isCall = 1, Uses = [R0] in
 def CALLS : C166Inst<4, (outs), (ins calltarget:$dst, variable_ops),
                      "CALLS\tSEG $dst, SOF $dst", []>;
+// A far call a far function ends with, CALLS f / RETS, is emitted as
+// JMPS f: f returns to this function's caller (C166AsmPrinter).
+let isCodeGenOnly = 1 in
+def JMPS : C166Inst<4, (outs), (ins calltarget:$dst),
+                    "JMPS\tSEG $dst, SOF $dst", []>;
 def : Pat<(C166call tglobaladdr:$dst), (CALL tglobaladdr:$dst)>;
 def : Pat<(C166call texternalsym:$dst), (CALL texternalsym:$dst)>;
 def : Pat<(C166calls tglobaladdr:$dst), (CALLS tglobaladdr:$dst)>;
@@ -1219,6 +1267,35 @@ def : Pat<(C166selectcc (i16 0), (i16 1), (and GPR:$r, singlebit:$m), 0, ccNE),
 }
 let AddedComplexity = 6 in
 def : Pat<(and (srl (not GPR:$x), imm4:$n), 1), (BITXN GPR:$x, imm:$n)>;
+
+// _putbit with a value that is not a constant: a bit of a word in memory
+// (BMOV d.n, s.m, folded from a load by C166InstrInfo::optimizeLoadInstr),
+// of a register (BMOV d.n, Rw.m), a whole 0/1 register (Rw.0), or the carry
+// of an unsigned compare (CMP a, b / BMOV d.n, C). As the inline BSET/BCLR
+// they replace, they order all memory accesses around them.
+let mayLoad = 1, mayStore = 1, hasSideEffects = 1, Defs = [PSW] in {
+def PUTBITr  : C166Inst<4, (outs), (ins absaddr:$d, imm16:$n, GPR:$rs),
+                        "BMOV\t$d.$n, $rs.0", []>;
+def PUTBITb  : C166Inst<4, (outs), (ins absaddr:$d, imm16:$n, GPR:$rs, imm16:$m),
+                        "BMOV\t$d.$n, $rs.$m", []>;
+def PUTBITNb : C166Inst<4, (outs), (ins absaddr:$d, imm16:$n, GPR:$rs, imm16:$m),
+                        "BMOVN\t$d.$n, $rs.$m", []>;
+def PUTBITa  : C166Inst<4, (outs), (ins absaddr:$d, imm16:$n, absaddr:$s, imm16:$m),
+                        "BMOV\t$d.$n, $s.$m", []>;
+def PUTBITNa : C166Inst<4, (outs), (ins absaddr:$d, imm16:$n, absaddr:$s, imm16:$m),
+                        "BMOVN\t$d.$n, $s.$m", []>;
+def BMOVaC   : C166Inst<4, (outs), (ins absaddr:$d, imm16:$n), "BMOV\t$d.$n, C", []>;
+def BMOVNaC  : C166Inst<4, (outs), (ins absaddr:$d, imm16:$n), "BMOVN\t$d.$n, C", []>;
+def BMOVaZ   : C166Inst<4, (outs), (ins absaddr:$d, imm16:$n), "BMOV\t$d.$n, Z", []>;
+// From a _Bool just returned in USR0 (C166FlagBranches).
+let Uses = [USR0] in {
+def BMOVaU   : C166Inst<4, (outs), (ins absaddr:$d, imm16:$n), "BMOV\t$d.$n, USR0", []>;
+def BMOVNaU  : C166Inst<4, (outs), (ins absaddr:$d, imm16:$n), "BMOVN\t$d.$n, USR0", []>;
+}
+def BMOVNaZ  : C166Inst<4, (outs), (ins absaddr:$d, imm16:$n), "BMOVN\t$d.$n, Z", []>;
+def PUTBITCMPrr : C166Pseudo<(outs), (ins absaddr:$d, imm16:$n, GPR:$a, GPR:$b, i16imm:$k), "", []>;
+def PUTBITCMPri : C166Pseudo<(outs), (ins absaddr:$d, imm16:$n, GPR:$a, imm16:$b, i16imm:$k), "", []>;
+}
 
 // A _Bool result that is an unsigned compare: CMP a, b / BMOV USR0, C
 // (BMOVN for the opposite; bit 0 of y +/- C is C for y = 0).

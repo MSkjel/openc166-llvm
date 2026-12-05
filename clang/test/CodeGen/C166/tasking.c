@@ -58,7 +58,7 @@ int readbit(void) { return P2_13; }
 // CHECK-NEXT:  POP MDC
 // CHECK-NEXT:  RETI
 // CHECK:       _isr?T ENDP
-void _interrupt(0x22) _using(push) isr(void) { ticks = ticks * 3; }
+void _interrupt(0x22) _using(push) isr(void) { ticks = ticks * 11; }
 
 // _using(bank) switches to that register bank as TASKING does: the bank
 // inherits the user stack pointer, and the instruction after SCXT CP may

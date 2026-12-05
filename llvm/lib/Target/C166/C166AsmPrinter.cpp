@@ -68,6 +68,7 @@ class C166AsmPrinter : public AsmPrinter {
   /// The last instruction written changed CP (SCXT CP): the next may not
   /// use a GPR.
   bool CPChanged = false;
+  bool TailJumped = false; // the RETS after a CALLS emitted as JMPS
   /// How many of the _far/_huge accesses that follow the last EXTS/EXTP
   /// written it still covers.
   unsigned ExtCovered = 0;
@@ -482,6 +483,19 @@ C166AsmPrinter::carryAlreadySet(const MachineInstr *MI) const {
       break;
     }
   }
+  // ADD d, #k; CMP d, #k: the sum is below k exactly when the ADD carried
+  // (MOVs to other registers between leave C alone).
+  if (Imm && (CC == C166CC::ULT || CC == C166CC::UGE) &&
+      MI->getOperand(1).isImm()) {
+    const MachineInstr *P = Prev;
+    while (P && isMove(P->getOpcode()) && !writes(P, A))
+      P = prevReal(P);
+    if (P && P->getOpcode() == C166::ADDri &&
+        P->getOperand(0).getReg() == A && P->getOperand(2).isImm() &&
+        ((P->getOperand(2).getImm() ^ MI->getOperand(1).getImm()) & 0xFFFF) == 0 &&
+        (MI->getOperand(1).getImm() & 0xFFFF) != 0)
+      return CC == C166CC::ULT ? C166CC::C : C166CC::NC;
+  }
   if (Imm)
     return std::nullopt;
   // The carry (borrow) cases: MOVs between leave C alone, as long as they
@@ -558,6 +572,36 @@ C166AsmPrinter::carryAlreadySet(const MachineInstr *MI) const {
   return std::nullopt;
 }
 
+/// Whether the instruction sets Z and N from the value it writes (a move, an
+/// ALU operation, a shift; a far load or a product read ends in one).
+static bool setsZN(unsigned Opc) {
+  switch (Opc) {
+  // Moves, ALU operations and shifts set Z and N from the value written.
+  case C166::MOVrr: case C166::MOVri: case C166::MOVrm: case C166::MOVra:
+  case C166::MOVBZ: case C166::MOVBS: case C166::MOVBZra: case C166::MOVBSra:
+  case C166::POPU: case C166::MOVfromMDL: case C166::MOVfromMDH:
+  // Far and huge loads end in the MOV, MOVBZ or MOVBS of the value.
+  case C166::FLDhw: case C166::FLDhbz: case C166::FLDhbs:
+  case C166::FLDfw: case C166::FLDfbz: case C166::FLDfbs:
+  case C166::FLDAhw: case C166::FLDAhbz: case C166::FLDAhbs:
+  case C166::FLDAfw: case C166::FLDAfbz: case C166::FLDAfbs:
+  case C166::ADDrr: case C166::ADDri: case C166::ADDra:
+  case C166::SUBrr: case C166::SUBri: case C166::SUBra:
+  case C166::ANDrr: case C166::ANDri: case C166::ANDra:
+  case C166::ORrr: case C166::ORri: case C166::ORra:
+  case C166::XORrr: case C166::XORri: case C166::XORra:
+  case C166::NEG: case C166::CPL:
+  case C166::SHLrr: case C166::SHLri: case C166::SHRrr: case C166::SHRri:
+  case C166::ASHRrr: case C166::ASHRri:
+  // These end in MOV Rd, MDL or MOV Rd, MDH.
+  case C166::MUL16: case C166::MULHS16: case C166::MULHU16:
+  case C166::SDIV16: case C166::UDIV16: case C166::SREM16: case C166::UREM16:
+    return true;
+  default:
+    return false;
+  }
+}
+
 /// For BRCC r, #0, cc: the condition to jump on without the CMP, if the
 /// instruction just before set Z and N from r. Only Z and N are known
 /// (an ADD or SUB sets C and V from its own operands), so this works for
@@ -624,29 +668,14 @@ C166AsmPrinter::flagsAlreadySet(const MachineInstr *MI) const {
         Prev->getOperand(Prev->getOperand(1).isDead() ? 0 : 1);
     return !Last.isDead() && Last.getReg() == R ? CC : std::nullopt;
   }
+  // MOV mem, R sets Z and N from R too (the value it moves).
+  if (Prev->getOpcode() == C166::MOVar && Prev->getOperand(1).isReg() &&
+      Prev->getOperand(1).getReg() == R)
+    return CC;
   if (Prev->getNumExplicitDefs() != 1 || !Prev->getOperand(0).isReg() ||
       Prev->getOperand(0).getReg() != R || Prev->getOperand(0).isDead())
     return std::nullopt;
-  switch (Prev->getOpcode()) {
-  // Moves, ALU operations and shifts set Z and N from the value written.
-  case C166::MOVrr: case C166::MOVri: case C166::MOVrm: case C166::MOVra:
-  case C166::MOVBZ: case C166::MOVBS: case C166::MOVBZra: case C166::MOVBSra:
-  case C166::POPU: case C166::MOVfromMDL: case C166::MOVfromMDH:
-  case C166::ADDrr: case C166::ADDri: case C166::ADDra:
-  case C166::SUBrr: case C166::SUBri: case C166::SUBra:
-  case C166::ANDrr: case C166::ANDri: case C166::ANDra:
-  case C166::ORrr: case C166::ORri: case C166::ORra:
-  case C166::XORrr: case C166::XORri: case C166::XORra:
-  case C166::NEG: case C166::CPL:
-  case C166::SHLrr: case C166::SHLri: case C166::SHRrr: case C166::SHRri:
-  case C166::ASHRrr: case C166::ASHRri:
-  // These end in MOV Rd, MDL or MOV Rd, MDH.
-  case C166::MUL16: case C166::MULHS16: case C166::MULHU16:
-  case C166::SDIV16: case C166::UDIV16: case C166::SREM16: case C166::UREM16:
-    return CC;
-  default:
-    return std::nullopt;
-  }
+  return setsZN(Prev->getOpcode()) ? CC : std::nullopt;
 }
 
 /// For BRCC a, b, cc first in a block whose one predecessor ends in a
@@ -1282,6 +1311,32 @@ bool C166AsmPrinter::expandPseudo(const MachineInstr *MI) {
     }
     return true;
   }
+  case C166::PUTBITCMPrr:
+  case C166::PUTBITCMPri: {
+    // Z of a value against 0 is set already by the instruction that made
+    // it (AND R13, #99 / BMOV x.n, Z).
+    const MachineInstr *Prev = prevReal(MI);
+    bool ZSet = MI->getOpcode() == C166::PUTBITCMPri &&
+                (MI->getOperand(4).getImm() & 2) &&
+                (MI->getOperand(3).getImm() & 0xFFFF) == 0 && Prev &&
+                setsZN(Prev->getOpcode()) && Prev->getNumExplicitDefs() == 1 &&
+                Prev->getOperand(0).isReg() &&
+                Prev->getOperand(0).getReg() == MI->getOperand(2).getReg();
+    if (ZSet)
+      ;
+    else if (MI->getOpcode() == C166::PUTBITCMPrr)
+      emit(C166::CMPrr, {Op(2), Op(3)});
+    else
+      emit(C166::CMPri,
+           {Op(2), MCOperand::createImm(MI->getOperand(3).getImm() & 0xFFFF)});
+    if (MI->getOperand(4).getImm() & 2)
+      emit(MI->getOperand(4).getImm() & 1 ? C166::BMOVNaZ : C166::BMOVaZ,
+           {Op(0), Op(1)});
+    else
+      emit(MI->getOperand(4).getImm() & 1 ? C166::BMOVNaC : C166::BMOVaC,
+           {Op(0), Op(1)});
+    return true;
+  }
   case C166::SETUSR0CMPrr:
   case C166::SETUSR0CMPri: {
     if (MI->getOpcode() == C166::SETUSR0CMPrr)
@@ -1562,6 +1617,30 @@ void C166AsmPrinter::emitInstruction(const MachineInstr *MI) {
   CPChanged = MI->getOpcode() == C166::BANKIN;
   if (stepAbsorbed(MI))
     return;
+  // CALLS f directly before the RETS the function ends with: JMPS f, and f
+  // returns to this function's caller (a tail call; no frame to undo, since
+  // nothing is between them).
+  if (MI->getOpcode() == C166::RETS && TailJumped) {
+    TailJumped = false;
+    return;
+  }
+  TailJumped = false;
+  if (MI->getOpcode() == C166::CALLS &&
+      (MI->getOperand(0).isGlobal() || MI->getOperand(0).isSymbol())) {
+    auto Next = std::next(MI->getIterator());
+    while (Next != MI->getParent()->instr_end() && Next->isMetaInstruction())
+      ++Next;
+    if (Next != MI->getParent()->instr_end() &&
+        Next->getOpcode() == C166::RETS) {
+      MCInst Call, Jump;
+      lowerInstruction(MI, Call);
+      Jump.setOpcode(C166::JMPS);
+      Jump.addOperand(Call.getOperand(0));
+      EmitToStreamer(*OutStreamer, Jump);
+      TailJumped = true;
+      return;
+    }
+  }
   if (C166InstrInfo::needsEXTR(*MI))
     emitExtr(MI);
   if (expandPseudo(MI))

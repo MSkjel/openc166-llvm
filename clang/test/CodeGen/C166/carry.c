@@ -53,9 +53,9 @@ unsigned char sat8(unsigned char a, unsigned char b) { unsigned char s = a + b; 
 
 // Signed: JMP cc_V, and saturation from the sign of the wrapped result.
 // CHECK-LABEL: _sadd:
-// CHECK:       ADD R12, R13
+// CHECK:       ADD R4, R13
 // CHECK-NOT:   BMOV
-// CHECK:       JMP cc_V,
+// CHECK:       JMP cc_NV,
 // CHECK-LABEL: _ssat:
 // CHECK:       ADD R4, R13
 // CHECK-NEXT:  JMP cc_NV,
@@ -74,9 +74,9 @@ int bovf(int a, int b, int *p) { return __builtin_add_overflow(a, b, p); }
 // Unsigned overflow builtins, with a MOV or a store between the operation
 // and the jump.
 // CHECK-LABEL: _uo:
-// CHECK:       SUB R5, R13
-// CHECK-NEXT:  MOV R4, #7
-// CHECK-NEXT:  JMP cc_C,
+// CHECK:       SUB R4, R13
+// CHECK-NEXT:  JMP cc_NC,
+// CHECK:       MOV R4, #7
 // CHECK-LABEL: _uaddbr:
 // CHECK:       ADD R13, R12
 // CHECK-NEXT:  MOV [R14], R13

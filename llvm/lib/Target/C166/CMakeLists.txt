@@ -13,6 +13,7 @@ tablegen(LLVM C166GenSubtargetInfo.inc -gen-subtarget)
 add_public_tablegen_target(C166CommonTableGen)
 
 add_llvm_target(C166CodeGen
+  C166AliasAnalysis.cpp
   C166AsmPrinter.cpp
   C166DivL.cpp
   C166FrameLowering.cpp
@@ -21,7 +22,10 @@ add_llvm_target(C166CodeGen
   C166ISelLowering.cpp
   C166MDOperands.cpp
   C166EdgeMoves.cpp
+  C166DeadExtends.cpp
   C166BoolReturns.cpp
+  C166DirectStores.cpp
+  C166PutBitPaths.cpp
   C166ConstantsAfterCalls.cpp
   C166VolatileBits.cpp
   C166FlagBranches.cpp
@@ -44,6 +48,7 @@ add_llvm_target(C166CodeGen
   CodeGenTypes
   Core
   MC
+  Passes
   ScalarOpts
   SelectionDAG
   Support

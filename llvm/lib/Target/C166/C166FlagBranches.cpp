@@ -325,6 +325,52 @@ static bool usr0Branch(MachineInstr &Br, MachineRegisterInfo &MRI,
   return true;
 }
 
+/// _putbit(f(), w, n) of a _Bool f returned in USR0: BMOV w.n, USR0 (BMOVN
+/// for its complement), not MOV r, #0 / BMOV r.0, USR0 / BMOV w.n, r.0, when
+/// nothing between the two changes USR0.
+static bool usr0PutBit(MachineInstr &PB, MachineRegisterInfo &MRI,
+                       const TargetInstrInfo &TII) {
+  unsigned Opc = PB.getOpcode();
+  bool Inv = Opc == C166::PUTBITNb;
+  if (Opc != C166::PUTBITr && Opc != C166::PUTBITb && Opc != C166::PUTBITNb)
+    return false;
+  if (Opc != C166::PUTBITr && PB.getOperand(3).getImm() != 0)
+    return false;
+  if (!PB.getOperand(2).isReg())
+    return false;
+  SmallVector<MachineInstr *, 2> Copies;
+  Register R = throughCopies(MRI, PB.getOperand(2).getReg(), Copies);
+  if (!R.isVirtual() || !MRI.hasOneNonDBGUse(R))
+    return false;
+  MachineInstr *Get = MRI.getVRegDef(R);
+  // The complement, XOR r, #1: BMOVN.
+  if (Get && Get->getOpcode() == C166::XORri && Get->getOperand(2).isImm() &&
+      Get->getOperand(2).getImm() == 1 &&
+      Get->getOperand(1).getReg().isVirtual() &&
+      MRI.hasOneNonDBGUse(Get->getOperand(1).getReg())) {
+    Copies.push_back(Get);
+    Inv = !Inv;
+    R = Get->getOperand(1).getReg();
+    Get = MRI.getVRegDef(R);
+  }
+  if (!Get || Get->getOpcode() != C166::GETUSR0 ||
+      Get->getParent() != PB.getParent())
+    return false;
+  for (auto I = std::next(Get->getIterator()); &*I != &PB; ++I)
+    if (I->isCall() || I->isInlineAsm() ||
+        I->modifiesRegister(C166::USR0, nullptr))
+      return false;
+  BuildMI(*PB.getParent(), PB, PB.getDebugLoc(),
+          TII.get(Inv ? C166::BMOVNaU : C166::BMOVaU))
+      .add(PB.getOperand(0))
+      .add(PB.getOperand(1));
+  PB.eraseFromParent();
+  for (MachineInstr *C : Copies)
+    C->eraseFromParent();
+  Get->eraseFromParent();
+  return true;
+}
+
 bool C166FlagBranches::runOnMachineFunction(MachineFunction &MF) {
   if (skipFunction(MF.getFunction()))
     return false;
@@ -340,6 +386,14 @@ bool C166FlagBranches::runOnMachineFunction(MachineFunction &MF) {
         Xors.push_back(&MI);
   for (MachineInstr *Xor : Xors)
     Changed |= bitsDiffer(*Xor);
+  SmallVector<MachineInstr *, 8> PutBits;
+  for (MachineBasicBlock &MBB : MF)
+    for (MachineInstr &MI : MBB)
+      if (MI.getOpcode() == C166::PUTBITr || MI.getOpcode() == C166::PUTBITb ||
+          MI.getOpcode() == C166::PUTBITNb)
+        PutBits.push_back(&MI);
+  for (MachineInstr *PB : PutBits)
+    Changed |= usr0PutBit(*PB, *MRI, *TII);
   SmallVector<MachineInstr *, 8> Brs;
   for (MachineBasicBlock &MBB : MF)
     for (MachineInstr &MI : MBB)

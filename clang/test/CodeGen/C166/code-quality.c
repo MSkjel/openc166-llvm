@@ -60,9 +60,7 @@ unsigned flag(void) { return FLAG; }
 // CHECK-LABEL: _countdown:
 // CHECK:       SUB R12, #1
 // CHECK-NEXT:  JMP cc_EQ,
-// CHECK:       ADD _counter, R4
-// CHECK-NEXT:  SUB R12, #1
-// CHECK-NEXT:  JMP cc_NE,
+// CHECK:       SUB _counter, ONES
 int countdown(int n) {
   while (--n)
     counter++;

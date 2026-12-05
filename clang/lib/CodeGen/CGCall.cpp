@@ -3321,6 +3321,24 @@ void CodeGenModule::ConstructAttributeList(StringRef Name,
     }
   }
 
+  // C166: c166_regparam("Rn") on a parameter and c166_return("Rn") on the
+  // function, for the back end (on the function and at its calls alike).
+  if (const auto *FD = dyn_cast_or_null<FunctionDecl>(TargetDecl)) {
+    if (const auto *A = FD->getAttr<C166ReturnAttr>())
+      FuncAttrs.addAttribute("c166-return", A->getRegName());
+    for (unsigned I = 0, E = FD->getNumParams(); I != E && I < FI.arg_size();
+         ++I)
+      if (const auto *A = FD->getParamDecl(I)->getAttr<C166RegParamAttr>()) {
+        auto [First, N] = IRFunctionArgs.getIRArgs(I);
+        if (N == 1) {
+          // An assembly caller promises nothing about the upper byte.
+          ArgAttrs[First].removeAttribute(llvm::Attribute::ZExt);
+          ArgAttrs[First].removeAttribute(llvm::Attribute::SExt);
+          ArgAttrs[First].addAttribute("c166-reg", A->getRegName());
+        }
+      }
+  }
+
   SmallVector<llvm::AttributeSet, 4> ArgAttrSets;
   for (const llvm::AttrBuilder &Attrs : ArgAttrs)
     ArgAttrSets.push_back(llvm::AttributeSet::get(getLLVMContext(), Attrs));

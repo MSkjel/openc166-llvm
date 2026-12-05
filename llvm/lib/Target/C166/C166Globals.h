@@ -216,6 +216,23 @@ enum OperandFlags : unsigned {
   MO_PAG = 4,
 };
 
+/// The register number (0..15) a c166_regparam / c166_return attribute
+/// ("c166-reg" on a parameter, "c166-return" on a function) names, or -1
+/// (compiler issue 41).
+inline int attrRegister(const Attribute &A) {
+  if (!A.isValid() || !A.isStringAttribute())
+    return -1;
+  StringRef S = A.getValueAsString();
+  unsigned N;
+  if (S.size() < 2 || (S[0] != 'R' && S[0] != 'r') ||
+      S.drop_front().getAsInteger(10, N) || N > 15)
+    return -1;
+  return N;
+}
+inline int returnRegister(const Function &F) {
+  return attrRegister(F.getFnAttribute("c166-return"));
+}
+
 } // namespace C166
 } // namespace llvm
 

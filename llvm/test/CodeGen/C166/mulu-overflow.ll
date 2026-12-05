@@ -7,10 +7,11 @@
 
 ; CHECK-LABEL: _sat16:
 ; CHECK:      MULU R12, R13
-; CHECK-NEXT: MOV R5, MDL
+; CHECK-NEXT: MOV R4, MDL
 ; CHECK-NOT:  MDH
 ; CHECK-NOT:  CMP
-; CHECK:      JMP cc_V,
+; CHECK:      JMP cc_NV,
+; CHECK:      MOV R4, #65535
 
 ; CHECK-LABEL: _muladd:
 ; CHECK:      MULU R13, R14

@@ -480,6 +480,7 @@ def TargetAArch64 : TargetArch<["aarch64", "aarch64_be", "aarch64_32"]>;
 def TargetAMDGPU : TargetArch<["amdgpu", "r600"]>;
 def TargetAnyArm : TargetArch<!listconcat(TargetARM.Arches, TargetAArch64.Arches)>;
 def TargetAVR : TargetArch<["avr"]>;
+def TargetC166 : TargetArch<["c166"]>;
 def TargetBPF : TargetArch<["bpfel", "bpfeb"]>;
 def TargetLoongArch : TargetArch<["loongarch32", "loongarch64"]>;
 def TargetMips32 : TargetArch<["mips", "mipsel"]>;
@@ -1085,6 +1086,22 @@ def AVRInterrupt : InheritableAttr, TargetSpecificAttr<TargetAVR> {
   let Subjects = SubjectList<[Function]>;
   let ParseKind = "Interrupt";
   let Documentation = [AVRInterruptDocs];
+}
+
+// C166: an argument passed (or a parameter received) in a given register,
+// and a result returned in one, for assembly interfaces that use other
+// registers than R12-R15 and R4 (openc166-llvm, compiler issue 41).
+def C166RegParam : InheritableParamAttr, TargetSpecificAttr<TargetC166> {
+  let Spellings = [Clang<"c166_regparam">];
+  let Args = [StringArgument<"RegName">];
+  let Subjects = SubjectList<[ParmVar]>;
+  let Documentation = [Undocumented];
+}
+def C166Return : InheritableAttr, TargetSpecificAttr<TargetC166> {
+  let Spellings = [Clang<"c166_return">];
+  let Args = [StringArgument<"RegName">];
+  let Subjects = SubjectList<[Function]>;
+  let Documentation = [Undocumented];
 }
 
 def AVRSignal : InheritableAttr, TargetSpecificAttr<TargetAVR> {

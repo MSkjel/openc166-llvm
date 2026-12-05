@@ -15,7 +15,7 @@ declare i16 @s(i16, i16)
 ; CHECK-NEXT: MOV R13, #2
 ; CHECK-NEXT: CALLS
 ; CHECK-NOT:  [R0+]
-; CHECK:      RETS
+; CHECK:      JMPS
 define void @save() {
   call void @w(i16 420, i16 1)
   %v = call i16 @s(i16 420, i16 2)

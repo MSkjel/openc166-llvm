@@ -117,15 +117,19 @@ _mod32(long __x, int __y) {
 #define _getbit(operand, bitoffset)                                            \
   ((_Bool)(((operand) >> (bitoffset)) & 1))
 
+/* The back end makes a call of __c166_putbit one instruction on the bit:
+   BSET/BCLR for a constant, BMOV from the bit of a word the value is
+   (_putbit(_getbit(w, 3), x, 5): BMOV x.5, w.3) or from the carry of an
+   unsigned compare, BMOV from bit 0 of the value otherwise. Like the
+   inline BSET/BCLR it replaces, it orders the memory accesses around it
+   (a call of a function nothing is known of). nomerge: two calls with
+   other bits or words are not made one, whose operands would not be
+   constants. */
+__attribute__((nomerge)) void __c166_putbit(int __value,
+                                            volatile void *__operand,
+                                            unsigned int __bitoffset);
 #define _putbit(value, operand, bitoffset)                                     \
-  do {                                                                         \
-    if (value)                                                                 \
-      __asm__ volatile("BSET %0.%1" ::"i"(&(operand)), "i"(bitoffset)          \
-                       : "memory");                                            \
-    else                                                                       \
-      __asm__ volatile("BCLR %0.%1" ::"i"(&(operand)), "i"(bitoffset)          \
-                       : "memory");                                            \
-  } while (0)
+  __c166_putbit((value) ? 1 : 0, (volatile void *)&(operand), (bitoffset))
 
 /* operand = (operand & ~mask) | (value & mask), in one go per byte. BFLDx ORs
  * its data in unmasked, so the value is masked here. */

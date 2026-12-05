@@ -156,6 +156,26 @@ void C166FrameLowering::emitEpilogue(MachineFunction &MF,
 
 // Saved highest first and restored lowest first, as TASKING does
 // (R9, R8, R7, R6 ... R6, R7, R8, R9).
+// A function with c166_return in a saved register (R6..R9, compiler issue
+// 41) leaves its result there: neither saved nor restored.
+void C166FrameLowering::determineCalleeSaves(MachineFunction &MF,
+                                             BitVector &SavedRegs,
+                                             RegScavenger *RS) const {
+  TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
+  int N = C166::returnRegister(MF.getFunction());
+  if (N < 0)
+    return;
+  const TargetRegisterInfo *TRI = MF.getSubtarget().getRegisterInfo();
+  static const MCPhysReg R[] = {C166::R0,  C166::R1,  C166::R2,  C166::R3,
+                                C166::R4,  C166::R5,  C166::R6,  C166::R7,
+                                C166::R8,  C166::R9,  C166::R10, C166::R11,
+                                C166::R12, C166::R13, C166::R14, C166::R15};
+  bool Wide = MF.getFunction().getReturnType()->getPrimitiveSizeInBits() > 16;
+  for (int I = N; I <= (Wide ? N + 1 : N) && I <= 15; ++I)
+    for (MCRegAliasIterator A(R[I], TRI, true); A.isValid(); ++A)
+      SavedRegs.reset(*A);
+}
+
 bool C166FrameLowering::spillCalleeSavedRegisters(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
     ArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {

@@ -19,10 +19,10 @@ define i16 @load_store(ptr %p, i16 %v) {
   ret i16 %old
 }
 
-; Read-modify-write straight on the global.
+; Read-modify-write straight on the global (+ 1: SUB _g, ONES).
 ; CHECK-LABEL: _global:
-; CHECK:       MOV R4, #1
-; CHECK-NEXT:  ADD _g, R4
+; CHECK:       SUB _g, ONES
+; CHECK-NEXT:  RET
 define void @global() {
   %v = load i16, ptr @g
   %w = add i16 %v, 1

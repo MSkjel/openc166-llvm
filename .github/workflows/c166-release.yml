@@ -52,7 +52,7 @@ permissions:
 
 env:
   # openc166 for tag pushes; change it with the release that needs another.
-  OPENC166_REF: ${{ inputs.openc166 || 'v0.7.33' }}
+  OPENC166_REF: ${{ inputs.openc166 || 'v0.7.70' }}
 
 jobs:
   package:

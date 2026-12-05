@@ -388,14 +388,8 @@ bool C166AsmPrinter::byteFlagsSet(const MachineInstr *MI) const {
   const MachineInstr *Prev = prevReal(MI);
   if ((Cond != C166CC::EQ && Cond != C166CC::NE) || !Prev)
     return false;
-  switch (Prev->getOpcode()) {
-  case C166::MOVBrm: case C166::MOVBra: case C166::MOVBrind:
-  case C166::MOVBrpi: case C166::FLDhba: case C166::FLDfba:
-  case C166::FLDIhba: case C166::FLDIfba:
-    return Prev->getOperand(0).getReg() == MI->getOperand(0).getReg();
-  default:
-    return false;
-  }
+  return C166InstrInfo::byteLoadSetsZ(Prev->getOpcode()) &&
+         Prev->getOperand(0).getReg() == MI->getOperand(0).getReg();
 }
 
 /// For BRCC a, b, cc: the condition to jump on without the CMP when an
@@ -572,36 +566,6 @@ C166AsmPrinter::carryAlreadySet(const MachineInstr *MI) const {
   return std::nullopt;
 }
 
-/// Whether the instruction sets Z and N from the value it writes (a move, an
-/// ALU operation, a shift; a far load or a product read ends in one).
-static bool setsZN(unsigned Opc) {
-  switch (Opc) {
-  // Moves, ALU operations and shifts set Z and N from the value written.
-  case C166::MOVrr: case C166::MOVri: case C166::MOVrm: case C166::MOVra:
-  case C166::MOVBZ: case C166::MOVBS: case C166::MOVBZra: case C166::MOVBSra:
-  case C166::POPU: case C166::MOVfromMDL: case C166::MOVfromMDH:
-  // Far and huge loads end in the MOV, MOVBZ or MOVBS of the value.
-  case C166::FLDhw: case C166::FLDhbz: case C166::FLDhbs:
-  case C166::FLDfw: case C166::FLDfbz: case C166::FLDfbs:
-  case C166::FLDAhw: case C166::FLDAhbz: case C166::FLDAhbs:
-  case C166::FLDAfw: case C166::FLDAfbz: case C166::FLDAfbs:
-  case C166::ADDrr: case C166::ADDri: case C166::ADDra:
-  case C166::SUBrr: case C166::SUBri: case C166::SUBra:
-  case C166::ANDrr: case C166::ANDri: case C166::ANDra:
-  case C166::ORrr: case C166::ORri: case C166::ORra:
-  case C166::XORrr: case C166::XORri: case C166::XORra:
-  case C166::NEG: case C166::CPL:
-  case C166::SHLrr: case C166::SHLri: case C166::SHRrr: case C166::SHRri:
-  case C166::ASHRrr: case C166::ASHRri:
-  // These end in MOV Rd, MDL or MOV Rd, MDH.
-  case C166::MUL16: case C166::MULHS16: case C166::MULHU16:
-  case C166::SDIV16: case C166::UDIV16: case C166::SREM16: case C166::UREM16:
-    return true;
-  default:
-    return false;
-  }
-}
-
 /// For BRCC r, #0, cc: the condition to jump on without the CMP, if the
 /// instruction just before set Z and N from r. Only Z and N are known
 /// (an ADD or SUB sets C and V from its own operands), so this works for
@@ -610,38 +574,8 @@ std::optional<unsigned>
 C166AsmPrinter::flagsAlreadySet(const MachineInstr *MI) const {
   if (MI->getOpcode() != C166::BRCCri || !MI->getOperand(1).isImm())
     return std::nullopt;
-  std::optional<unsigned> CC;
-  unsigned Cond = MI->getOperand(2).getImm();
-  switch (MI->getOperand(1).getImm() & 0xFFFF) {
-  case 0:
-    if (Cond == C166CC::EQ || Cond == C166CC::NE)
-      CC = Cond;
-    else if (Cond == C166CC::SLT)
-      CC = C166CC::N;
-    else if (Cond == C166CC::SGE)
-      CC = C166CC::NN;
-    break;
-  // Sign tests in other words: r > -1, r <= -1; r > 7FFFH, r < 8000H
-  // unsigned (as min/max with 0 and 7FFFH become).
-  case 0xFFFF:
-    if (Cond == C166CC::SGT)
-      CC = C166CC::NN;
-    else if (Cond == C166CC::SLE)
-      CC = C166CC::N;
-    break;
-  case 0x7FFF:
-    if (Cond == C166CC::UGT)
-      CC = C166CC::N;
-    else if (Cond == C166CC::ULE)
-      CC = C166CC::NN;
-    break;
-  case 0x8000:
-    if (Cond == C166CC::UGE)
-      CC = C166CC::N;
-    else if (Cond == C166CC::ULT)
-      CC = C166CC::NN;
-    break;
-  }
+  std::optional<unsigned> CC = C166InstrInfo::signTestCond(
+      MI->getOperand(1).getImm(), MI->getOperand(2).getImm());
   if (!CC)
     return std::nullopt;
   const MachineInstr *Prev = MI->getPrevNode();
@@ -672,10 +606,10 @@ C166AsmPrinter::flagsAlreadySet(const MachineInstr *MI) const {
   if (Prev->getOpcode() == C166::MOVar && Prev->getOperand(1).isReg() &&
       Prev->getOperand(1).getReg() == R)
     return CC;
-  if (Prev->getNumExplicitDefs() != 1 || !Prev->getOperand(0).isReg() ||
+  if (!Prev->getNumExplicitDefs() || !Prev->getOperand(0).isReg() ||
       Prev->getOperand(0).getReg() != R || Prev->getOperand(0).isDead())
     return std::nullopt;
-  return setsZN(Prev->getOpcode()) ? CC : std::nullopt;
+  return C166InstrInfo::setsZN(Prev->getOpcode()) ? CC : std::nullopt;
 }
 
 /// For BRCC a, b, cc first in a block whose one predecessor ends in a
@@ -1319,7 +1253,7 @@ bool C166AsmPrinter::expandPseudo(const MachineInstr *MI) {
     bool ZSet = MI->getOpcode() == C166::PUTBITCMPri &&
                 (MI->getOperand(4).getImm() & 2) &&
                 (MI->getOperand(3).getImm() & 0xFFFF) == 0 && Prev &&
-                setsZN(Prev->getOpcode()) && Prev->getNumExplicitDefs() == 1 &&
+                C166InstrInfo::setsZN(Prev->getOpcode()) && Prev->getNumExplicitDefs() == 1 &&
                 Prev->getOperand(0).isReg() &&
                 Prev->getOperand(0).getReg() == MI->getOperand(2).getReg();
     if (ZSet)

@@ -454,6 +454,7 @@ public:
       addPass(createC166MDOperands());
       addPass(createC166DeadExtends());
       addPass(createC166EdgeMoves());
+      addPass(createC166FlagSources());
     }
     addPass(&BranchRelaxationPassID);
     if (getOptLevel() != CodeGenOptLevel::None)

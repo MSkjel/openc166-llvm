@@ -29,6 +29,7 @@ FunctionPass *createC166SubBranch();
 FunctionPass *createC166WideCompares();
 FunctionPass *createC166MDOperands();
 FunctionPass *createC166EdgeMoves();
+FunctionPass *createC166FlagSources();
 FunctionPass *createC166DeadExtends();
 FunctionPass *createC166ReturnJumps();
 FunctionPass *createC166BoolReturns();

@@ -550,3 +550,83 @@ MachineInstr *C166InstrInfo::optimizeLoadInstr(MachineInstr &MI,
   FoldAsLoadDefReg = 0;
   return New;
 }
+
+/// Moves, ALU operations and shifts set Z and N from the value written (the
+/// first operand); a far load or a product read ends in one.
+bool C166InstrInfo::setsZN(unsigned Opc) {
+  switch (Opc) {
+  case C166::MOVrr: case C166::MOVri: case C166::MOVrm: case C166::MOVra:
+  case C166::MOVrind: case C166::MOVrpi:
+  case C166::MOVBZ: case C166::MOVBS: case C166::MOVBZra: case C166::MOVBSra:
+  case C166::MOVBZrpi: case C166::MOVBSrpi:
+  case C166::POPU: case C166::MOVfromMDL: case C166::MOVfromMDH:
+  // Far and huge loads end in the MOV, MOVBZ or MOVBS of the value.
+  case C166::FLDhw: case C166::FLDhbz: case C166::FLDhbs:
+  case C166::FLDfw: case C166::FLDfbz: case C166::FLDfbs:
+  case C166::FLDIhw: case C166::FLDIhbz: case C166::FLDIhbs:
+  case C166::FLDIfw: case C166::FLDIfbz: case C166::FLDIfbs:
+  case C166::FLDAhw: case C166::FLDAhbz: case C166::FLDAhbs:
+  case C166::FLDAfw: case C166::FLDAfbz: case C166::FLDAfbs:
+  case C166::ADDrr: case C166::ADDri: case C166::ADDra:
+  case C166::SUBrr: case C166::SUBri: case C166::SUBra:
+  case C166::ANDrr: case C166::ANDri: case C166::ANDra:
+  case C166::ORrr: case C166::ORri: case C166::ORra:
+  case C166::XORrr: case C166::XORri: case C166::XORra:
+  case C166::NEG: case C166::CPL:
+  case C166::SHLrr: case C166::SHLri: case C166::SHRrr: case C166::SHRri:
+  case C166::ASHRrr: case C166::ASHRri:
+  // These end in MOV Rd, MDL or MOV Rd, MDH.
+  case C166::MUL16: case C166::MULHS16: case C166::MULHU16:
+  case C166::SDIV16: case C166::UDIV16: case C166::SREM16: case C166::UREM16:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool C166InstrInfo::byteLoadSetsZ(unsigned Opc) {
+  switch (Opc) {
+  case C166::MOVBrm: case C166::MOVBra: case C166::MOVBrind:
+  case C166::MOVBrpi: case C166::FLDhba: case C166::FLDfba:
+  case C166::FLDIhba: case C166::FLDIfba:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/// r = 0, != 0, < 0, >= 0 on Z and N; and the sign tests in other words:
+/// r > -1, r <= -1; r > 7FFFH, r < 8000H unsigned (as min/max with 0 and
+/// 7FFFH become).
+std::optional<unsigned> C166InstrInfo::signTestCond(int64_t Imm,
+                                                    unsigned Cond) {
+  switch (Imm & 0xFFFF) {
+  case 0:
+    if (Cond == C166CC::EQ || Cond == C166CC::NE)
+      return Cond;
+    if (Cond == C166CC::SLT)
+      return C166CC::N;
+    if (Cond == C166CC::SGE)
+      return C166CC::NN;
+    break;
+  case 0xFFFF:
+    if (Cond == C166CC::SGT)
+      return C166CC::NN;
+    if (Cond == C166CC::SLE)
+      return C166CC::N;
+    break;
+  case 0x7FFF:
+    if (Cond == C166CC::UGT)
+      return C166CC::N;
+    if (Cond == C166CC::ULE)
+      return C166CC::NN;
+    break;
+  case 0x8000:
+    if (Cond == C166CC::UGE)
+      return C166CC::N;
+    if (Cond == C166CC::ULT)
+      return C166CC::NN;
+    break;
+  }
+  return std::nullopt;
+}

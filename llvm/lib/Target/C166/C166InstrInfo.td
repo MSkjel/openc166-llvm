@@ -316,8 +316,9 @@ def POPU  : C166Inst<2, (outs GPR:$rd), (ins), "MOV\t$rd, [R0+]", []>;
 
 // Loads that step the pointer on: MOV Rd, [Rs+] and MOVB Rb, [Rs+] (the
 // pointer grows by the size read). Selected in C++ (post-increment loads
-// are not TableGen patterns).
-let mayLoad = 1, Defs = [PSW], Constraints = "$base = $wb" in {
+// are not TableGen patterns), so their lack of side effects is stated.
+let mayLoad = 1, hasSideEffects = 0, Defs = [PSW],
+    Constraints = "$base = $wb" in {
 def MOVrpi  : C166Inst<2, (outs GPR:$rd, GPR:$wb), (ins GPR:$base),
                        "MOV\t$rd, [$base+]", []>;
 def MOVBrpi : C166Inst<2, (outs GPRLlo:$rd, GPR:$wb), (ins GPR:$base),

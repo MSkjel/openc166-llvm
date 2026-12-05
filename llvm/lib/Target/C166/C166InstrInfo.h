@@ -11,6 +11,7 @@
 
 #include "C166RegisterInfo.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
+#include <optional>
 
 #define GET_INSTRINFO_HEADER
 #include "C166GenInstrInfo.inc"
@@ -61,6 +62,14 @@ public:
   /// Whether MI reaches an ESFR through a short reg or bitoff operand and so
   /// needs an EXTR before it.
   static bool needsEXTR(const MachineInstr &MI);
+
+  /// Whether the instruction sets Z and N from the word it writes.
+  static bool setsZN(unsigned Opc);
+  /// Whether the instruction is a byte read (MOVB) that sets Z from the byte.
+  static bool byteLoadSetsZ(unsigned Opc);
+  /// For a test of a word against Imm with condition Cond: the condition on
+  /// Z or N alone (Z and N set from the word) that decides it, if any.
+  static std::optional<unsigned> signTestCond(int64_t Imm, unsigned Cond);
 
   MachineInstr *optimizeLoadInstr(MachineInstr &MI,
                                   const MachineRegisterInfo *MRI,

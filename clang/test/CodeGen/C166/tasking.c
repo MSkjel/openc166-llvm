@@ -23,6 +23,8 @@ volatile int ticks;
 // CHECK:       BSET P2.13
 // CHECK:       BFLDL P2, #0, #0
 // CHECK:       BFLDH P2, #15, #5
+// CHECK:       BFLDL P2, #240, #48
+// CHECK:       BFLDH P2, #0, #0
 // CHECK:       BSET _flags.2
 // CHECK:       BCLR IEN
 void sfrs(void) {
@@ -30,6 +32,7 @@ void sfrs(void) {
   _putbit(1, P2, 12);
   P2_13 = 1;
   _bfld(P2, 0x0F00, 0x0500);
+  _bfld(P2, 0x00F0, 0x0F35);
   ready = 1;
   IEN = 0;
 }

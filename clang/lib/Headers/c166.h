@@ -127,12 +127,14 @@ _mod32(long __x, int __y) {
                        : "memory");                                            \
   } while (0)
 
-/* operand = (operand & ~mask) | (value & mask), in one go per byte. */
+/* operand = (operand & ~mask) | (value & mask), in one go per byte. BFLDx ORs
+ * its data in unmasked, so the value is masked here. */
 #define _bfld(operand, mask, value)                                            \
   __asm__ volatile("BFLDL %0, #%1, #%2\n\tBFLDH %0, #%3, #%4" ::"i"(           \
                        &(operand)),                                            \
-                   "i"((mask)&0xFF), "i"((value)&0xFF),                        \
-                   "i"(((mask) >> 8) & 0xFF), "i"(((value) >> 8) & 0xFF)       \
+                   "i"((mask)&0xFF), "i"((value) & (mask)&0xFF),               \
+                   "i"(((mask) >> 8) & 0xFF),                                  \
+                   "i"((((value) & (mask)) >> 8) & 0xFF)                       \
                    : "memory")
 
 /* Test a semaphore bit and clear (set) it, in one instruction (JBC, JNBS).

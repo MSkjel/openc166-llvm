@@ -252,6 +252,8 @@ C166TargetLowering::C166TargetLowering(const TargetMachine &TM,
   setTargetDAGCombine({ISD::UDIV, ISD::UREM, ISD::SDIV, ISD::SREM});
   // Bits 8-23 of a 32-bit value: byte moves (MID8).
   setTargetDAGCombine({ISD::OR, ISD::FSHR, ISD::FSHL});
+  // A 32-bit value saturated to 16 bits: a test of its high word.
+  setTargetDAGCombine(ISD::TRUNCATE);
   setOperationAction(ISD::SUB, MVT::i32, Custom);
 
   setOperationAction(ISD::VASTART, MVT::Other, Custom);
@@ -1694,10 +1696,63 @@ static SDValue combineAddCompare(SDNode *N, SelectionDAG &DAG) {
   return SDValue();
 }
 
+/// The value a 32-bit smin/smax clamp to [Lo, Hi] works on (either order of
+/// the two), or none.
+static SDValue clampedValue(SDValue In, int64_t Lo, int64_t Hi) {
+  auto Const = [](SDValue V, int64_t C) {
+    auto *K = dyn_cast<ConstantSDNode>(V);
+    return K && K->getSExtValue() == C;
+  };
+  unsigned Outer = In.getOpcode();
+  if (Outer != ISD::SMIN && Outer != ISD::SMAX)
+    return SDValue();
+  unsigned Inner = Outer == ISD::SMIN ? ISD::SMAX : ISD::SMIN;
+  SDValue Mid = In.getOperand(0);
+  if (Mid.getOpcode() != Inner || !Mid.hasOneUse() ||
+      !Const(In.getOperand(1), Outer == ISD::SMIN ? Hi : Lo) ||
+      !Const(Mid.getOperand(1), Inner == ISD::SMIN ? Hi : Lo))
+    return SDValue();
+  return Mid.getOperand(0);
+}
+
+/// trunc (clamp x to the 16-bit signed or unsigned range): x's low word when
+/// the high word is its extension (sign, or zero), else the limit on the side
+/// of the high word's sign (7FFFH ^ hi >> 15, ~(hi >> 15)): a compare and a
+/// select on 16-bit halves instead of 32-bit compares.
+static SDValue combineTruncSat(SDNode *N, SelectionDAG &DAG) {
+  SDValue In = N->getOperand(0);
+  if (N->getValueType(0) != MVT::i16 || In.getValueType() != MVT::i32 ||
+      !In.hasOneUse())
+    return SDValue();
+  bool Signed = true;
+  SDValue X = clampedValue(In, -32768, 32767);
+  if (!X) {
+    X = clampedValue(In, 0, 65535);
+    Signed = false;
+  }
+  if (!X)
+    return SDValue();
+  SDLoc DL(N);
+  SDValue Lo = DAG.getNode(ISD::TRUNCATE, DL, MVT::i16, X);
+  SDValue Hi = DAG.getNode(
+      ISD::TRUNCATE, DL, MVT::i16,
+      DAG.getNode(ISD::SRL, DL, MVT::i32, X, DAG.getConstant(16, DL, MVT::i32)));
+  SDValue K15 = DAG.getConstant(15, DL, MVT::i16);
+  SDValue HiSign = DAG.getNode(ISD::SRA, DL, MVT::i16, Hi, K15);
+  SDValue Ext = Signed ? DAG.getNode(ISD::SRA, DL, MVT::i16, Lo, K15)
+                       : DAG.getConstant(0, DL, MVT::i16);
+  SDValue Limit =
+      DAG.getNode(ISD::XOR, DL, MVT::i16, HiSign,
+                  DAG.getConstant(Signed ? 0x7FFF : 0xFFFF, DL, MVT::i16));
+  return DAG.getSelectCC(DL, Hi, Ext, Lo, Limit, ISD::SETEQ);
+}
+
 SDValue C166TargetLowering::PerformDAGCombine(SDNode *N,
                                               DAGCombinerInfo &DCI) const {
   SelectionDAG &DAG = DCI.DAG;
   unsigned Opc = N->getOpcode();
+  if (Opc == ISD::TRUNCATE)
+    return combineTruncSat(N, DAG);
   // (lo >> 8) | (hi << 8), bits 8-23 of hi:lo: MID8, whose byte moves
   // take bytes 1 and 2 (from MDL/MDH too, C166MDOperands).
   if (N->getValueType(0) == MVT::i16 &&

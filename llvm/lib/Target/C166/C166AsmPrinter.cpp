@@ -94,6 +94,7 @@ public:
   void emitLinkage(const GlobalValue *GV, MCSymbol *GVSym) const override;
   void emitFixedVariable(const GlobalVariable *GV);
   void emitFarVariable(const GlobalVariable *GV);
+  void emitOwnSectionVariable(const GlobalVariable *GV);
   void emitGlobalAlias(const Module &M, const GlobalAlias &GA) override;
   const MCExpr *lowerConstant(const Constant *CV, const Constant *BaseCV,
                               uint64_t Offset) override;
@@ -1623,6 +1624,12 @@ void C166AsmPrinter::emitGlobalVariable(const GlobalVariable *GV) {
   }
   // _near on a variable only says what is true anyway (data is near).
   bool Near = GV->getSection() == ".c166.near";
+  if (GV->hasSection() && !Near && !GV->getSection().starts_with(".") &&
+      GV->getSection() != "llvm.metadata" && !GV->isDeclarationForLinker() &&
+      GV->hasInitializer() && !GV->isConstant()) {
+    emitOwnSectionVariable(GV);
+    return;
+  }
   if (GV->isDeclarationForLinker() || !GV->hasInitializer() ||
       (GV->hasSection() && !Near)) {
     AsmPrinter::emitGlobalVariable(GV);
@@ -1661,6 +1668,27 @@ void C166AsmPrinter::emitGlobalVariable(const GlobalVariable *GV) {
       OutContext.getELFSection(".c166.data_init", ELF::SHT_PROGBITS, 0));
   emitAlignment(Alignment, GV);
   emitGlobalConstant(DL, GV->getInitializer());
+}
+
+/// A near variable in a section of its own (__attribute__((section("NAME"))),
+/// a name without a leading dot): A166 section NAME of class 'NAME', which
+/// the link places; only space, cleared by the startup code as C166_BSS
+/// (?SECTION_START?NAME). An initial value would never be copied there.
+void C166AsmPrinter::emitOwnSectionVariable(const GlobalVariable *GV) {
+  if (!GV->getInitializer()->isNullValue())
+    report_fatal_error("C166: " + GV->getName() + " in section " +
+                       GV->getSection() +
+                       ": only zero-initialised variables (cleared at "
+                       "startup) can have a section of their own");
+  const DataLayout &DL = GV->getDataLayout();
+  MCSymbol *Sym = getSymbol(GV);
+  OutStreamer->switchSection(OutContext.getELFSection(
+      GV->getSection(), ELF::SHT_NOBITS, ELF::SHF_ALLOC | ELF::SHF_WRITE));
+  emitVisibility(Sym, GV->getVisibility(), true);
+  emitLinkage(GV, Sym);
+  emitAlignment(getGVAlignment(GV, DL), GV);
+  OutStreamer->emitLabel(Sym);
+  OutStreamer->emitZeros(DL.getTypeAllocSize(GV->getValueType()));
 }
 
 /// A166 has no weak symbols. An ODR definition (a C++ inline function or

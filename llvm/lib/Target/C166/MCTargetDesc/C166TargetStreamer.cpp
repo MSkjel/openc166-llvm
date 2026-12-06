@@ -129,6 +129,10 @@ static KeilSection classify(const MCSection *Section,
     return {"C166_USTACK", "DATA WORD PUBLIC 'CNEAR'"};
   if (ELFName == ".c166.bitword")
     return {"C166_BITWORD", "DATA BITADDRESSABLE PUBLIC 'CBITWORDS'"};
+  // A variable's own section (C166AsmPrinter::emitOwnSectionVariable): the
+  // class is its name.
+  if (!ELFName.starts_with("."))
+    return {ELFName.str(), "DATA WORD PUBLIC '" + ELFName.str() + "'"};
   if (ELFName.starts_with(".rodata"))
     return {Module + "_NC", "DATA WORD PUBLIC 'CNEARROM'"};
   if (ELFName.starts_with(".bss"))

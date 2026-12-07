@@ -318,16 +318,23 @@ static bool memIncrementsFolded(MachineFunction &MF,
 
 /// JMP cc_UC to a block that only returns: the return itself (RET, RETS
 /// or RETI; 2 bytes, where JMP takes 4, and no jump at run time). Before
-/// branch relaxation also a short epilogue (MaxInstrs: two restores and the
-/// return, at most 4 bytes more than the JMPR it replaces).
+/// branch relaxation (Relax) also a short epilogue (MaxInstrs: two restores
+/// and the return, at most 4 bytes more than the JMPR it replaces), but not
+/// after a bit test in the block: relaxing it needs the block analyzable,
+/// which a return there is not (the pass after relaxation takes those).
 static bool returnJumps(MachineFunction &MF, const TargetInstrInfo *TII,
-                        unsigned MaxInstrs) {
+                        unsigned MaxInstrs, bool Relax) {
   bool Changed = false;
   SmallPtrSet<MachineBasicBlock *, 4> Copied;
   for (MachineBasicBlock &MBB : MF) {
     MachineBasicBlock::iterator T = MBB.getLastNonDebugInstr();
     if (T == MBB.end() || T->getOpcode() != C166::JMP ||
         !T->getOperand(0).isMBB())
+      continue;
+    if (Relax && any_of(MBB.terminators(), [&](const MachineInstr &I) {
+          return I.isConditionalBranch() &&
+                 !TII->isBranchOffsetInRange(I.getOpcode(), INT32_MAX);
+        }))
       continue;
     MachineBasicBlock *Dest = T->getOperand(0).getMBB();
     if (Dest == &MBB || !Dest->succ_empty())
@@ -362,7 +369,7 @@ bool C166DeadExtends::runOnMachineFunction(MachineFunction &MF) {
   bool Changed = memIncrements(MF, TRI);
   Changed |= memIncrementsFolded(MF, TRI);
   Changed |= returnJumps(MF, MF.getSubtarget().getInstrInfo(),
-                         MF.getFunction().hasMinSize() ? 1 : 3);
+                         MF.getFunction().hasMinSize() ? 1 : 3, true);
   for (MachineBasicBlock &MBB : MF)
     for (MachineInstr &MI : make_early_inc_range(MBB)) {
       if (MI.getOpcode() != C166::MOVBZ && MI.getOpcode() != C166::MOVBS)
@@ -397,7 +404,7 @@ public:
   C166ReturnJumps() : MachineFunctionPass(ID) {}
   StringRef getPassName() const override { return "C166 jumps to returns"; }
   bool runOnMachineFunction(MachineFunction &MF) override {
-    return returnJumps(MF, MF.getSubtarget().getInstrInfo(), 1);
+    return returnJumps(MF, MF.getSubtarget().getInstrInfo(), 1, false);
   }
 };
 } // namespace
